@@ -124,8 +124,6 @@ enum ProjectCmd {
     /// Ask the host to register and clone a project from a GitHub link (SSH or HTTPS).
     Request {
         link: String,
-        #[arg(long)]
-        clone_from: Option<String>,
     },
     /// Set a project's state (queued, in_progress, blocked, delivered, cancelled).
     State {
@@ -257,11 +255,11 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
             }
             inner::project(ProjectInnerCmd::Clone { project })?;
         }
-        Cmd::Project(ProjectCmd::Request { link, clone_from }) => {
+        Cmd::Project(ProjectCmd::Request { link }) => {
             if !inside {
                 host_init_socket(&state, &cli.lab);
             }
-            inner::project(ProjectInnerCmd::Request { link, clone_from })?;
+            inner::project(ProjectInnerCmd::Request { link })?;
         }
         Cmd::Project(ProjectCmd::State {
             name,

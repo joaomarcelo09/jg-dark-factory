@@ -124,3 +124,56 @@ fn project_request_name_clash() {
             .contains(&format!("Project intake failed for {link}"))
     }));
 }
+
+#[test]
+fn project_request_non_orchestrator_rejected() {
+    let tmp = tempfile::tempdir().unwrap();
+    let paths = df_init::InitPaths {
+        lab: tmp.path().join("lab"),
+        hub_socket: tmp.path().join("no-hub.sock"),
+        harness_dir: tmp.path().join("harness"),
+        login_dir: tmp.path().join("login"),
+        profile_dir: tmp.path().join("profile"),
+    };
+    let sup = df_init::Supervisor::new(paths);
+    let req = df_init::proto::InitRequest::ProjectRequest {
+        link: "https://github.com/owner/demo".into(),
+    };
+    let reply = df_init::server::handle(&sup, "coordinator-ghost", req);
+    assert!(!reply.ok);
+    let err = reply.error.unwrap_or_default();
+    assert!(err.contains("cannot request a project"), "{err}");
+}
+
+#[test]
+fn project_request_no_clone_from_field() {
+    let init = df_init::proto::InitRequest::ProjectRequest {
+        link: "https://github.com/owner/demo".into(),
+    };
+    let v = serde_json::to_value(&init).unwrap();
+    assert_eq!(
+        v,
+        serde_json::json!({"op": "project_request", "link": "https://github.com/owner/demo"})
+    );
+    let back: df_init::proto::InitRequest = serde_json::from_value(v).unwrap();
+    assert!(matches!(
+        back,
+        df_init::proto::InitRequest::ProjectRequest { ref link } if link == "https://github.com/owner/demo"
+    ));
+
+    let hub = df_hub::proto::HubRequest::ProjectRequest {
+        link: "https://github.com/owner/demo".into(),
+    };
+    let v = serde_json::to_value(&hub).unwrap();
+    assert_eq!(
+        v,
+        serde_json::json!({"op": "project_request", "link": "https://github.com/owner/demo"})
+    );
+    // A smuggled clone_from is ignored, never honoured.
+    let smuggled = serde_json::json!({"op": "project_request", "link": "l", "clone_from": "/etc"});
+    if let Ok(df_init::proto::InitRequest::ProjectRequest { link }) =
+        serde_json::from_value(smuggled)
+    {
+        assert_eq!(link, "l");
+    }
+}

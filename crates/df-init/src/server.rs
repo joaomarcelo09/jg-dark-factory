@@ -273,7 +273,7 @@ pub fn handle(sup: &Arc<Supervisor>, caller: &str, req: InitRequest) -> InitRepl
             }
             Ok(r.data)
         }
-        InitRequest::ProjectRequest { link, clone_from } => {
+        InitRequest::ProjectRequest { link } => {
             let allowed = caller == "host"
                 || sup
                     .record(caller)
@@ -283,7 +283,7 @@ pub fn handle(sup: &Arc<Supervisor>, caller: &str, req: InitRequest) -> InitRepl
                     "{caller} cannot request a project; only the Orchestrator can"
                 ));
             }
-            let r = hub_call(sup, HubRequest::ProjectRequest { link, clone_from });
+            let r = hub_call(sup, HubRequest::ProjectRequest { link });
             if !r.ok {
                 return Err(r.error.unwrap_or_default());
             }

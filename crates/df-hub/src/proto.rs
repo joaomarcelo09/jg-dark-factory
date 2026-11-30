@@ -89,7 +89,6 @@ pub enum HubRequest {
     /// Registers and clones a project from a repository link (the user's chat intake).
     ProjectRequest {
         link: String,
-        clone_from: Option<String>,
     },
     Roles,
     Settings,

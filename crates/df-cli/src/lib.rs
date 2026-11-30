@@ -63,7 +63,6 @@ pub enum ProjectInnerCmd {
     },
     Request {
         link: String,
-        clone_from: Option<String>,
     },
     State {
         project: String,
