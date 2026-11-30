@@ -193,10 +193,10 @@ impl Harness for ClaudeCode {
         ]
     }
     fn login_files(&self) -> Vec<LoginFile> {
-        vec![LoginFile {
-            user_rel: ".claude/.credentials.json".into(),
-            home_rel: ".claude/.credentials.json".into(),
-        }]
+        vec![LoginFile::linked(
+            ".claude/.credentials.json",
+            ".claude/.credentials.json",
+        )]
     }
     fn egress_hosts(&self) -> Vec<String> {
         [

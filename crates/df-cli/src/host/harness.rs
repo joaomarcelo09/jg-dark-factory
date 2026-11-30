@@ -57,8 +57,13 @@ pub fn check_roles(roles: &RolesConfig, avail: &BTreeMap<HarnessId, Availability
         .collect()
 }
 
-/// Binds for every available harness: its native binary and its login files, read-only.
-pub fn container_binds(avail: &BTreeMap<HarnessId, Availability>) -> Vec<Bind> {
+/// Binds for every available harness: its native binary and its login files, read-only. Login
+/// files the adapter derives (see `Harness::stage_login`) are written into `stage_root` first —
+/// a credentials-only snapshot, never the user's whole store.
+pub fn container_binds(
+    avail: &BTreeMap<HarnessId, Availability>,
+    stage_root: &Path,
+) -> Result<Vec<Bind>, String> {
     let home = user_home();
     let mut binds = Vec::new();
     for (h, a) in avail {
@@ -73,6 +78,11 @@ pub fn container_binds(avail: &BTreeMap<HarnessId, Availability>) -> Vec<Bind> {
                 .join(ad.binary_name()),
         ));
         for lf in ad.login_files() {
+            // A `copy` login file is never bound from the user's home: it is derived by
+            // `stage_login` below, so only the credentials-only snapshot enters the lab.
+            if lf.copy {
+                continue;
+            }
             let src = home.join(&lf.user_rel);
             if src.exists() {
                 binds.push(Bind::ro(
@@ -83,8 +93,14 @@ pub fn container_binds(avail: &BTreeMap<HarnessId, Availability>) -> Vec<Bind> {
                 ));
             }
         }
+        for rel in ad.stage_login(&home, &stage_root.join(h.as_str()))? {
+            binds.push(Bind::ro(
+                stage_root.join(h.as_str()).join(&rel),
+                Path::new("/opt/df/login").join(h.as_str()).join(&rel),
+            ));
+        }
     }
-    binds
+    Ok(binds)
 }
 
 /// The model cache: `<state>/cache/models/<harness>.json`.

@@ -92,6 +92,16 @@ fn agent_home_each_agent_has_its_own() {
         let h = adapter(harness);
         let mut l = launch(agent);
         l.role = Role::Coder;
+        // OpenCode's login store doubles as a writable per-agent db. It is copied in once (the
+        // host stages a credentials-only snapshot); an existing copy is never overwritten.
+        let home_db = lab
+            .paths
+            .home(agent)
+            .join(".local/share/opencode/opencode.db");
+        if h.login_files().iter().any(|f| f.copy) {
+            fs::create_dir_all(home_db.parent().unwrap()).unwrap();
+            fs::write(&home_db, "the agent own db").unwrap();
+        }
         let home = df_sandbox::home::prepare(
             &lab.paths.homes(),
             h.as_ref(),
@@ -103,6 +113,19 @@ fn agent_home_each_agent_has_its_own() {
         assert_eq!(home, lab.paths.home(agent));
         for lf in h.login_files() {
             let link = home.join(&lf.home_rel);
+            if lf.copy {
+                assert!(
+                    fs::symlink_metadata(&link).unwrap().file_type().is_file(),
+                    "{}: a copied login store must be a file",
+                    link.display()
+                );
+                assert_eq!(
+                    fs::read_to_string(&link).unwrap(),
+                    "the agent own db",
+                    "a copied login store is the agent's own; re-prepare must keep it"
+                );
+                continue;
+            }
             assert!(
                 fs::symlink_metadata(&link)
                     .unwrap()

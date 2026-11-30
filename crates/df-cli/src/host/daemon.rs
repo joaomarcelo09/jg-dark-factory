@@ -58,14 +58,14 @@ fn build_config(
     lab: &LabPaths,
     avail: &std::collections::BTreeMap<df_core::roles::HarnessId, df_harness::Availability>,
     cgroup: Option<PathBuf>,
-) -> ContainerConfig {
+) -> Result<ContainerConfig, String> {
     let mut binds = ContainerConfig::system_binds();
     binds.push(Bind::ro(
         std::env::current_exe().unwrap_or_else(|_| companion("dark-factory")),
         "/opt/df/bin/dark-factory",
     ));
     binds.push(Bind::ro(companion("df-init"), "/opt/df/bin/df-init"));
-    binds.extend(harness::container_binds(avail));
+    binds.extend(harness::container_binds(avail, &lab.run().join("login"))?);
     // The container's resolver: hosts resolved on the host when the proxy starts, bind-mounted
     // over the host's read-only /etc (a mount on top of a read-only bind needs no write to it).
     binds.push(Bind::ro(lab.run().join("etc-hosts"), "/etc/hosts"));
@@ -80,7 +80,7 @@ fn build_config(
     let _ = std::fs::create_dir_all(lab.specs());
     let _ = std::fs::create_dir_all(lab.root().join("specs"));
     binds.push(Bind::ro(lab.specs(), "/lab/specs"));
-    ContainerConfig {
+    Ok(ContainerConfig {
         lab: lab.name.clone(),
         lab_root: lab.root(),
         run_dir: lab.run(),
@@ -102,7 +102,7 @@ fn build_config(
         ],
         hostname: format!("lab-{}", lab.name),
         cgroup,
-    }
+    })
 }
 
 /// Runs the lab until it is stopped. Returns the process exit code.
@@ -230,7 +230,10 @@ fn run_inner(
     let mut backoff = Duration::from_secs(5);
     loop {
         let avail = harness::all();
-        let cfg = build_config(state, lab, &avail, cgroup.clone());
+        let cfg = match build_config(state, lab, &avail, cgroup.clone()) {
+            Ok(c) => c,
+            Err(e) => return fail(hub, e),
+        };
         let mut container = match Container::start(&cfg, &setup, lab) {
             Ok(c) => c,
             Err(e) => return fail(hub, format!("container start failed: {e}")),

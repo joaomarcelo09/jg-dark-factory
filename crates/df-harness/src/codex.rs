@@ -129,10 +129,7 @@ impl Harness for Codex {
         vec![home.join(".local/bin/codex"), home.join(".codex/bin/codex")]
     }
     fn login_files(&self) -> Vec<LoginFile> {
-        vec![LoginFile {
-            user_rel: ".codex/auth.json".into(),
-            home_rel: ".codex/auth.json".into(),
-        }]
+        vec![LoginFile::linked(".codex/auth.json", ".codex/auth.json")]
     }
     fn egress_hosts(&self) -> Vec<String> {
         [
@@ -517,7 +514,7 @@ impl LiveProtocol for AppServer {
                     Some((msg, false)) => Codex.detect_usage_limit(msg),
                     None => None,
                 };
-                let login_problem = err.as_ref().map(|(m, _)| login_problem(m)).flatten();
+                let login_problem = err.as_ref().and_then(|(m, _)| login_problem(m));
                 ev.push(LiveEvent::TurnEnded(TurnResult {
                     ok,
                     text: std::mem::take(&mut self.text),

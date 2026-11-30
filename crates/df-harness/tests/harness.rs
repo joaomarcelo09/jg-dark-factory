@@ -263,6 +263,79 @@ fn conformance_ordinary_failures_are_not_usage_limits() {
 }
 
 #[test]
+fn opencode_login_lives_in_the_credential_db() {
+    use df_harness::opencode;
+    // A user home whose `opencode.db` holds the login — and a session that must never leave it.
+    let home = tempfile::tempdir().unwrap();
+    let db = home.path().join(".local/share/opencode/opencode.db");
+    fs::create_dir_all(db.parent().unwrap()).unwrap();
+    {
+        let c = rusqlite::Connection::open(&db).unwrap();
+        c.execute_batch(
+            "CREATE TABLE account (id TEXT);
+             CREATE TABLE account_state (id INTEGER);
+             CREATE TABLE credential (id TEXT, active INTEGER);
+             CREATE TABLE session (id TEXT, body TEXT);",
+        )
+        .unwrap();
+        c.execute("INSERT INTO account VALUES ('acc_1')", [])
+            .unwrap();
+        c.execute("INSERT INTO credential VALUES ('cred_1', 1)", [])
+            .unwrap();
+        c.execute(
+            "INSERT INTO session VALUES ('s_1', 'the user secret transcript')",
+            [],
+        )
+        .unwrap();
+    }
+    let oc = adapter(HarnessId::OpenCode);
+    oc.check_login(home.path()).unwrap();
+    // Staging keeps the login and drops everything else.
+    let stage = tempfile::tempdir().unwrap();
+    let staged = opencode::stage_credential_db(home.path(), stage.path()).unwrap();
+    assert_eq!(
+        staged,
+        vec![PathBuf::from(".local/share/opencode/opencode.db")]
+    );
+    let trimmed = stage.path().join(&staged[0]);
+    assert!(opencode::db_has_login(&trimmed));
+    {
+        let c = rusqlite::Connection::open(&trimmed).unwrap();
+        let sessions: i64 = c
+            .query_row("SELECT count(*) FROM session", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(sessions, 0, "the user's transcripts must not enter the lab");
+        let creds: i64 = c
+            .query_row("SELECT count(*) FROM credential", [], |r| r.get(0))
+            .unwrap();
+        assert!(creds > 0, "the login was trimmed away");
+    }
+    // The db login file is copied into each agent home, not linked.
+    assert!(oc.login_files().iter().any(|f| f.copy));
+    // A db without an active credential is a refused login, and so is no login at all.
+    {
+        let c = rusqlite::Connection::open(&trimmed).unwrap();
+        c.execute("DELETE FROM credential", []).unwrap();
+    }
+    assert!(!opencode::db_has_login(&trimmed));
+    assert!(
+        oc.check_login(home.path()).is_ok(),
+        "the user home is untouched"
+    );
+    let none = tempfile::tempdir().unwrap();
+    let err = oc.check_login(none.path()).unwrap_err();
+    assert!(err.contains("opencode auth login"), "{err}");
+    // A user home with only the legacy auth.json still logs in.
+    fs::create_dir_all(none.path().join(".local/share/opencode")).unwrap();
+    fs::write(
+        none.path().join(".local/share/opencode/auth.json"),
+        r#"{"opencode-go":{"type":"api","key":"k"}}"#,
+    )
+    .unwrap();
+    oc.check_login(none.path()).unwrap();
+}
+
+#[test]
 fn conformance_a_token_that_cannot_be_refreshed_is_a_login_problem() {
     // Codex live: a failed turn whose error says the token could not be refreshed is reported as
     // a login problem with the reason, never as a generic failure or a usage limit.
@@ -598,7 +671,10 @@ fn profile_isolation_nothing_personal_reaches_the_agent() {
                 .to_string_lossy()
                 .to_string();
             assert!(
-                name.contains("auth") || name.contains("credentials") || name.contains("token"),
+                name.contains("auth")
+                    || name.contains("credentials")
+                    || name.contains("token")
+                    || name == "opencode.db",
                 "{}: {name} is not a login file",
                 h.id()
             );
