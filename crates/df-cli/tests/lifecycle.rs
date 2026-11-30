@@ -26,6 +26,11 @@ fn init_log(lab: &Lab) -> String {
 fn stop_keeps_the_lab() {
     let lab = Lab::new("stop_keeps");
     lab.start();
+    // The lab's own resolver files are what the container sees, even when the host's
+    // /etc/resolv.conf is a symlink into /run (systemd-resolved).
+    let (out, err, code) = lab.inside("orchestrator", "cat /etc/resolv.conf");
+    assert_eq!(code, Some(0), "{err}");
+    assert_eq!(out, df_sandbox::egress::resolv_conf(), "{err}");
     assert!(
         lab.ask("my repository is acme/widgets.", 10)
             .starts_with("ok")
