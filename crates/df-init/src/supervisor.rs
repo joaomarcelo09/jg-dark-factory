@@ -802,8 +802,9 @@ impl Supervisor {
             self.apply_pause(&reply);
         } else if !result.ok && !stopped {
             let detail = result
-                .error
+                .login_problem
                 .clone()
+                .or_else(|| result.error.clone())
                 .unwrap_or_else(|| "no reason given".into());
             let _ = hub(
                 &self.paths,
@@ -817,7 +818,10 @@ impl Supervisor {
         let summary = if result.ok {
             result.text.clone()
         } else {
-            format!("FAILED: {}", result.error.clone().unwrap_or_default())
+            format!(
+                "FAILED: {}",
+                result.login_problem.or(result.error).unwrap_or_default()
+            )
         };
         self.transcript(
             name,
@@ -1130,7 +1134,12 @@ impl Supervisor {
             return;
         }
         if !r.ok {
-            let detail = r.error.clone().unwrap_or_else(|| "no reason given".into());
+            // A login problem is reported as such, with the harness's own reason.
+            let detail = r
+                .login_problem
+                .clone()
+                .or_else(|| r.error.clone())
+                .unwrap_or_else(|| "no reason given".into());
             let _ = hub(
                 &self.paths,
                 &HubRequest::TurnFailed {

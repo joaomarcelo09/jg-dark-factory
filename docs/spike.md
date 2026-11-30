@@ -73,3 +73,5 @@ are bind-mounted read-only. Specifics:
   hidden by `--disable-slash-commands`; Codex `apps` (connectors) are disabled by feature flag.
 - Codex: `codex login status` reports "Logged in" even when the stored token can no longer be
   refreshed (seen on the spike machine). Only a real turn detects it; `doctor --probe` runs one.
+  A `turn.failed` saying "could not be refreshed" is reported as a login problem with the reason
+  (`df-harness::codex::login_problem`), never as a generic failure.

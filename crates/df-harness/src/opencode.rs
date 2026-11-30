@@ -538,6 +538,7 @@ impl LiveProtocol for Acp {
                         .context
                         .or_else(|| (self.usage.total() > 0).then(|| self.usage.total())),
                     usage_limit,
+                    login_problem: None,
                 }));
             }
             _ => events.push(LiveEvent::Activity),

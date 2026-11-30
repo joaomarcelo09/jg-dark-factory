@@ -162,6 +162,10 @@ pub struct TurnResult {
     /// Context size after the turn, in tokens, when the harness reports it.
     pub context_tokens: Option<u64>,
     pub usage_limit: Option<UsageLimit>,
+    /// The harness is logged out or its token can no longer be refreshed, with the reason
+    /// (`codex login status` can claim "Logged in" while this is what a real turn sees).
+    #[serde(default)]
+    pub login_problem: Option<String>,
 }
 
 /// Plan utilization reported by the harness itself (Claude Code's `rate_limit_event`,

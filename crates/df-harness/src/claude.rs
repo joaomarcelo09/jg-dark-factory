@@ -175,6 +175,7 @@ pub fn parse_result(v: &Value) -> TurnResult {
         duration_ms: v.get("duration_ms").and_then(Value::as_u64),
         context_tokens: context_of(&usage),
         usage_limit,
+        login_problem: None,
     }
 }
 

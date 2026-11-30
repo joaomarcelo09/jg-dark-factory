@@ -98,6 +98,26 @@ fn turn_error(turn: &Value) -> Option<(String, bool)> {
     Some((msg, limited))
 }
 
+/// A stored token that can no longer be refreshed is a login problem, with its reason, not a
+/// generic failure: `codex login status` still reports "Logged in", so only a real turn sees it.
+pub fn login_problem(text: &str) -> Option<String> {
+    let t = text.to_ascii_lowercase();
+    let dead_token = t.contains("could not be refreshed") || t.contains("failed to refresh");
+    let signed_out = t.contains("log in again")
+        || t.contains("log out and sign in")
+        || t.contains("not logged in");
+    (dead_token || signed_out).then(|| {
+        format!(
+            "codex is not logged in ({}); run `codex login` and try again",
+            df_core::redact::redact(text)
+                .chars()
+                .take(300)
+                .collect::<String>()
+                .trim_end()
+        )
+    })
+}
+
 impl Harness for Codex {
     fn id(&self) -> HarnessId {
         HarnessId::Codex
@@ -269,6 +289,7 @@ impl Harness for Codex {
         if !r.ok {
             let detail = error.unwrap_or_else(|| stderr.trim().to_string());
             r.usage_limit = self.detect_usage_limit(&detail);
+            r.login_problem = login_problem(&detail);
             r.error = Some(format!(
                 "codex exec failed (exit {}): {}",
                 exit_code.map_or("signal".into(), |c| c.to_string()),
@@ -496,6 +517,7 @@ impl LiveProtocol for AppServer {
                     Some((msg, false)) => Codex.detect_usage_limit(msg),
                     None => None,
                 };
+                let login_problem = err.as_ref().map(|(m, _)| login_problem(m)).flatten();
                 ev.push(LiveEvent::TurnEnded(TurnResult {
                     ok,
                     text: std::mem::take(&mut self.text),
@@ -509,6 +531,7 @@ impl LiveProtocol for AppServer {
                     duration_ms: turn.get("durationMs").and_then(Value::as_u64),
                     context_tokens: self.context,
                     usage_limit,
+                    login_problem,
                 }));
             }
             None => {
@@ -568,6 +591,7 @@ impl LiveProtocol for AppServer {
                             ev.push(LiveEvent::TurnEnded(TurnResult {
                                 ok: false,
                                 usage_limit: Codex.detect_usage_limit(&e),
+                                login_problem: login_problem(&e),
                                 error: Some(df_core::redact::redact(&e)),
                                 session_id: self.thread.clone(),
                                 ..Default::default()

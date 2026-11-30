@@ -263,6 +263,47 @@ fn conformance_ordinary_failures_are_not_usage_limits() {
 }
 
 #[test]
+fn conformance_a_token_that_cannot_be_refreshed_is_a_login_problem() {
+    // Codex live: a failed turn whose error says the token could not be refreshed is reported as
+    // a login problem with the reason, never as a generic failure or a usage limit.
+    let h = adapter(HarnessId::Codex);
+    let l = launch(Role::Orchestrator, HarnessId::Codex, "m");
+    let mut p = h.live_protocol(&l, &SessionStart::New { id: "x".into() });
+    let mut events = Vec::new();
+    for line in fixture(HarnessId::Codex, "live-auth-failed.jsonl").lines() {
+        events.extend(p.on_line(line).0);
+    }
+    let end = turn_ends(&events).pop().expect("a turn end");
+    assert!(!end.ok);
+    let lp = end.login_problem.expect("reported as a login problem");
+    assert!(
+        lp.contains("not logged in")
+            && lp.contains("could not be refreshed")
+            && lp.contains("codex login"),
+        "the reason is missing: {lp}"
+    );
+    assert!(end.usage_limit.is_none(), "a login failure is not a limit");
+    // The same message in one-shot mode keeps the reason too.
+    let r = h.parse_oneshot(
+        &fixture(HarnessId::Codex, "oneshot-auth-failed.jsonl"),
+        "",
+        Some(1),
+    );
+    let lp = r.login_problem.expect("one-shot login problem");
+    assert!(lp.contains("could not be refreshed"), "{lp}");
+    // Ordinary errors stay ordinary.
+    let r = h.parse_oneshot(
+        "{\"type\":\"turn.failed\",\"error\":{\"message\":\"the model refused\"}}",
+        "",
+        Some(1),
+    );
+    assert!(
+        r.login_problem.is_none(),
+        "not every failure is a login problem"
+    );
+}
+
+#[test]
 fn conformance_login_check_and_container_needs() {
     for h in all_adapters() {
         let home = tempfile::tempdir().unwrap();
