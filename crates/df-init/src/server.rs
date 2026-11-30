@@ -67,11 +67,14 @@ pub fn serve(
                 .get("as_agent")
                 .and_then(Value::as_str)
                 .map(str::to_string);
-            let caller = match sup.caller_of_pid(pid) {
-                Some(agent) => agent,
-                None if pid == 0 => "host".to_string(),
-                None => claimed.unwrap_or_else(|| "host".into()),
-            };
+            // The socket's peer credentials decide: a process inside an agent's tree is that
+            // agent, whatever it claims. A host process (its pid is invisible from inside the
+            // container, so the peer pid reads 0) is trusted infrastructure and may act as an
+            // agent (the desktop and the live checks do); an unclaimed one is the host.
+            let caller = sup
+                .caller_of_pid(pid)
+                .or(claimed)
+                .unwrap_or_else(|| "host".into());
             let reply = match serde_json::from_value::<InitRequest>(v) {
                 Ok(InitRequest::Shutdown) => {
                     let mut c = conn;

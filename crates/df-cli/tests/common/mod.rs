@@ -193,6 +193,28 @@ impl Lab {
         (o, e, code)
     }
 
+    /// A host-side CLI call acting as an agent, the way the desktop and the live checks do:
+    /// the init socket with a claimed identity, checked against the socket's peer credentials.
+    pub fn as_agent(&self, agent: &str, args: &[&str]) -> Output {
+        Command::new(bin())
+            .args([
+                "--state-dir",
+                self.state.root.to_str().unwrap(),
+                "--lab",
+                &self.name,
+            ])
+            .args(args)
+            .env_clear()
+            .env("HOME", &self.home)
+            .env("PATH", "/usr/local/sbin:/usr/local/bin:/usr/bin")
+            .env("DF_NO_SYSTEMD", "1")
+            .env("DF_NO_DESKTOP_NOTIFY", "1")
+            .env("DF_INIT_SOCKET", self.paths.init_socket())
+            .env("DF_AGENT", agent)
+            .output()
+            .unwrap()
+    }
+
     /// The host pid of a process the status shows with its pid inside the container.
     pub fn host_pid(&self, ns_pid: i32) -> Option<i32> {
         let init = self.status().init_pid?;
