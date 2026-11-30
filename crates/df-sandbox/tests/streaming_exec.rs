@@ -98,7 +98,13 @@ fn streaming_exec_process_dies_with_the_container() {
             })
             .collect()
     };
-    let before = host_sleepers();
+    // The shell printed its pid before it exec'd sleep: wait for the exec.
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let mut before = host_sleepers();
+    while before.is_empty() && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+        before = host_sleepers();
+    }
     assert!(!before.is_empty(), "sleeper visible from the host");
     let r = c.stop(Duration::from_secs(1));
     assert!(r.graceful || r.forced);
