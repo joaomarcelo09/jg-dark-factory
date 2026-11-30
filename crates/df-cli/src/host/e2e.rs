@@ -99,6 +99,10 @@ impl Runner for LocalGitRunner {
                             .and_then(|s| s.parse().ok())
                             .ok_or("no PR number")?;
                         let pr = prs.iter().find(|p| p["number"] == n).ok_or("no such PR")?;
+                        if a.contains(&"statusCheckRollup") {
+                            // The local toy remote has no CI: one passing check.
+                            return Ok(json!({"statusCheckRollup": [{"name": "ci", "status": "COMPLETED", "conclusion": "SUCCESS", "detailsUrl": ""}]}).to_string());
+                        }
                         let field = if a.contains(&"headRefName") {
                             "head"
                         } else {
@@ -106,7 +110,6 @@ impl Runner for LocalGitRunner {
                         };
                         Ok(pr[field].as_str().unwrap_or("").to_string())
                     }
-                    (Some("pr"), Some("checks")) => Ok("ci\tpass".into()),
                     (Some("pr"), Some("merge")) => {
                         let n: u64 = a
                             .get(2)
