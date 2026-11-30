@@ -36,6 +36,12 @@ Recorded output lives, sanitized, in `crates/df-harness/tests/fixtures/<harness>
 - OpenCode: `opencode models` printed 31 `opencode-go/...` and 11 `opencode/...` models. Only
   `opencode-go/` models are offered (the Go plan); the `opencode/` free models are not confirmed as part
   of the plan and are not offered. Efforts (from ACP `effort` option): `minimal, low, medium, high, xhigh, max`.
+- OpenCode 2.3.0 keeps the Go-plan login in `~/.local/share/opencode/opencode.db` (tables
+  `account`, `credential`), not in `auth.json`: a stale `auth.json` API key (expired) made every
+  lab run fail with "This API key has expired". The host now stages a credentials-only snapshot
+  of the db (consistent backup, all non-login tables dropped, vacuumed) and each agent home gets
+  its own copy to write sessions to. The user's transcripts never enter the lab. A user with
+  only a legacy `auth.json` still logs in.
 - agy: `agy models` prints `<id>\t<name>`; the effort is part of the id (`gemini-4-hydrogen-high`).
   Login: Google account (Antigravity subscription), file `~/.gemini/antigravity-cli/antigravity-oauth-token`.
 - Codex: `$CODEX_HOME/models_cache.json` (`models[].slug`, `visibility == "list"`,

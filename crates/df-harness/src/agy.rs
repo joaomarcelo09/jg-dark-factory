@@ -127,10 +127,10 @@ impl Harness for Agy {
         ]
     }
     fn login_files(&self) -> Vec<LoginFile> {
-        vec![LoginFile {
-            user_rel: ".gemini/antigravity-cli/antigravity-oauth-token".into(),
-            home_rel: ".gemini/antigravity-cli/antigravity-oauth-token".into(),
-        }]
+        vec![LoginFile::linked(
+            ".gemini/antigravity-cli/antigravity-oauth-token",
+            ".gemini/antigravity-cli/antigravity-oauth-token",
+        )]
     }
     fn egress_hosts(&self) -> Vec<String> {
         [

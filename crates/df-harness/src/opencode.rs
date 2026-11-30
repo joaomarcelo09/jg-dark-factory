@@ -93,6 +93,94 @@ fn model_arg(launch: &Launch) -> String {
     }
 }
 
+/// The tables that hold the login in `opencode.db`. Everything else — sessions, messages,
+/// projects: the user's own transcripts and history — is dropped from the staged snapshot and
+/// never enters the lab.
+const LOGIN_TABLES: [&str; 6] = [
+    "account",
+    "account_state",
+    "credential",
+    "control_account",
+    "migration",
+    "kv",
+];
+
+/// Whether `opencode.db` holds a usable login: an account and an active credential.
+pub fn db_has_login(db: &Path) -> bool {
+    use rusqlite::OpenFlags;
+    let Ok(conn) = rusqlite::Connection::open_with_flags(
+        db,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    ) else {
+        return false;
+    };
+    let count = |sql: &str| {
+        conn.query_row(sql, [], |r| r.get::<_, i64>(0))
+            .unwrap_or(-1)
+    };
+    count("SELECT count(*) FROM account") > 0
+        && count("SELECT count(*) FROM credential WHERE active = 1") > 0
+}
+
+/// Snapshots the user's `opencode.db` into `stage`, keeping only the login tables. Returns the
+/// staged file's path relative to `stage` (empty when the user has no db). The snapshot is
+/// consistent, WAL included, and vacuumed, so it opens cleanly read-only in the container.
+pub fn stage_credential_db(user_home: &Path, stage: &Path) -> Result<Vec<PathBuf>, String> {
+    let src = user_home.join(".local/share/opencode/opencode.db");
+    if !src.exists() {
+        return Ok(Vec::new());
+    }
+    let rel = PathBuf::from(".local/share/opencode/opencode.db");
+    let dest = stage.join(&rel);
+    let parent = dest.parent().expect("a parent");
+    std::fs::create_dir_all(parent)
+        .map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
+    let from = rusqlite::Connection::open_with_flags(
+        &src,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .map_err(|e| format!("cannot read {}: {e}", src.display()))?;
+    let mut to = rusqlite::Connection::open(&dest)
+        .map_err(|e| format!("cannot create {}: {e}", dest.display()))?;
+    {
+        let bk = rusqlite::backup::Backup::new(&from, &mut to)
+            .map_err(|e| format!("cannot snapshot {}: {e}", src.display()))?;
+        bk.run_to_completion(5, std::time::Duration::ZERO, None)
+            .map_err(|e| format!("snapshot of {} failed: {e}", src.display()))?;
+    }
+    let tables: Vec<String> = {
+        let mut stmt = to
+            .prepare("SELECT name FROM sqlite_master WHERE type = 'table'")
+            .map_err(|e| format!("{} is not a database: {e}", src.display()))?;
+        let names = stmt
+            .query_map([], |r| r.get::<_, String>(0))
+            .map_err(|e| format!("{} is not a database: {e}", src.display()))?;
+        names
+            .filter_map(|n| n.ok())
+            .filter(|n| n.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'))
+            .collect()
+    };
+    for t in &tables {
+        if !LOGIN_TABLES.contains(&t.as_str()) {
+            let _ = to.execute(&format!("DELETE FROM {t}"), []);
+        }
+    }
+    to.pragma_update(None, "journal_mode", "DELETE")
+        .map_err(|e| format!("cannot finish {}: {e}", dest.display()))?;
+    to.execute("VACUUM", [])
+        .map_err(|e| format!("cannot compact {}: {e}", dest.display()))?;
+    drop(to);
+    drop(from);
+    let _ = std::fs::set_permissions(&dest, std::os::unix::fs::PermissionsExt::from_mode(0o600));
+    if !db_has_login(&dest) {
+        return Err(format!(
+            "{} holds no OpenCode login; run `opencode auth login`",
+            src.display()
+        ));
+    }
+    Ok(vec![rel])
+}
+
 impl Harness for OpenCode {
     fn id(&self) -> HarnessId {
         HarnessId::OpenCode
@@ -104,10 +192,23 @@ impl Harness for OpenCode {
         vec![home.join(".opencode/bin/opencode")]
     }
     fn login_files(&self) -> Vec<LoginFile> {
-        vec![LoginFile {
-            user_rel: ".local/share/opencode/auth.json".into(),
-            home_rel: ".local/share/opencode/auth.json".into(),
-        }]
+        // OpenCode 2.3.0 keeps the Go-plan login in `opencode.db` (tables `account` and
+        // `credential`), which is also the session store: the host stages a credentials-only
+        // snapshot (see `stage_login`) and each agent gets its own copy to write sessions to.
+        vec![
+            LoginFile::copied(
+                ".local/share/opencode/opencode.db",
+                ".local/share/opencode/opencode.db",
+            ),
+            // Legacy: an API-key `auth.json` still authenticates the CLI.
+            LoginFile::linked(
+                ".local/share/opencode/auth.json",
+                ".local/share/opencode/auth.json",
+            ),
+        ]
+    }
+    fn stage_login(&self, user_home: &Path, stage: &Path) -> Result<Vec<PathBuf>, String> {
+        stage_credential_db(user_home, stage)
     }
     fn egress_hosts(&self) -> Vec<String> {
         ["opencode.ai:443", "api.opencode.ai:443", "models.dev:443"]
@@ -115,6 +216,18 @@ impl Harness for OpenCode {
             .to_vec()
     }
     fn check_login(&self, home: &Path) -> Result<(), String> {
+        // OpenCode 2.3.0 keeps the login in `opencode.db`: an account row plus an active
+        // `opencode-go` credential. The old `auth.json` (an API key) still authenticates.
+        let db = home.join(".local/share/opencode/opencode.db");
+        if db.exists() {
+            if db_has_login(&db) {
+                return Ok(());
+            }
+            return Err(format!(
+                "OpenCode has no active {PLAN_PROVIDER} credential in {}; run `opencode auth login`",
+                db.display()
+            ));
+        }
         let p = home.join(".local/share/opencode/auth.json");
         let text = std::fs::read_to_string(&p).map_err(|_| {
             format!(
@@ -128,13 +241,6 @@ impl Harness for OpenCode {
             return Err(format!(
                 "OpenCode is not logged in to the {PLAN_PROVIDER} plan; run `opencode auth login`"
             ));
-        }
-        if v.as_object().is_some_and(|o| {
-            o.values()
-                .any(|e| e.get("type").and_then(Value::as_str) == Some("api"))
-        }) {
-            // An API-key login is never used: the lab only bills subscriptions.
-            return Ok(());
         }
         Ok(())
     }

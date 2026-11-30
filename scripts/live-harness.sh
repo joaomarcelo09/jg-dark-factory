@@ -13,7 +13,7 @@ h="$(harness_id "${1:?harness}")"
 if [[ "$mode" == profile-isolation ]]; then
   # A throwaway user home: the real login files are copied in, every personal setup file is a marker.
   fake="$STATE/user-home"; mkdir -p "$fake"
-  for f in .claude/.credentials.json .local/share/opencode/auth.json .gemini/antigravity-cli/antigravity-oauth-token .codex/auth.json .codex/models_cache.json; do
+  for f in .claude/.credentials.json .local/share/opencode/auth.json .local/share/opencode/opencode.db .local/share/opencode/opencode.db-wal .local/share/opencode/opencode.db-shm .gemini/antigravity-cli/antigravity-oauth-token .codex/auth.json .codex/models_cache.json; do
     [[ -f "$HOME/$f" ]] && install -D -m600 "$HOME/$f" "$fake/$f"
   done
   for b in .local/bin/claude .opencode/bin/opencode .local/bin/agy; do [[ -e "$HOME/$b" ]] && install -D "$(readlink -f "$HOME/$b")" "$fake/$b"; done

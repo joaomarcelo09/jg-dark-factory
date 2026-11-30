@@ -208,6 +208,29 @@ pub trait LiveProtocol: Send {
 pub struct LoginFile {
     pub user_rel: PathBuf,
     pub home_rel: PathBuf,
+    /// Copied into the agent home instead of linked read-only: for a login store that doubles as
+    /// a writable per-agent database (OpenCode's `opencode.db`). The copy is made once; it then
+    /// belongs to the agent, sessions and token refreshes included.
+    pub copy: bool,
+}
+
+impl LoginFile {
+    /// Linked read-only into every agent home.
+    pub fn linked(user_rel: impl Into<PathBuf>, home_rel: impl Into<PathBuf>) -> Self {
+        LoginFile {
+            user_rel: user_rel.into(),
+            home_rel: home_rel.into(),
+            copy: false,
+        }
+    }
+    /// Copied into every agent home (once; the copy is then the agent's own).
+    pub fn copied(user_rel: impl Into<PathBuf>, home_rel: impl Into<PathBuf>) -> Self {
+        LoginFile {
+            user_rel: user_rel.into(),
+            home_rel: home_rel.into(),
+            copy: true,
+        }
+    }
 }
 
 /// A file rendered from the lab profile into an agent home.
@@ -266,6 +289,14 @@ pub trait Harness: Send + Sync {
     fn native_candidates(&self, user_home: &Path) -> Vec<PathBuf>;
     /// Login files to mount read-only in each agent home.
     fn login_files(&self) -> Vec<LoginFile>;
+    /// Derives login files the host must stage for the container (default: none). Runs on the
+    /// host with the user's home; writes into `stage` and returns the staged files' paths
+    /// relative to it (mirroring the `user_rel` of a declared login file, bound read-only like
+    /// the rest). Used where the harness's login lives inside a larger per-user store that must
+    /// not enter the lab whole.
+    fn stage_login(&self, _user_home: &Path, _stage: &Path) -> Result<Vec<PathBuf>, String> {
+        Ok(Vec::new())
+    }
     /// Hosts and ports the egress proxy must allow for this harness.
     fn egress_hosts(&self) -> Vec<String>;
     /// Checks the login in the user's home. `Err` holds the reason it is unusable.

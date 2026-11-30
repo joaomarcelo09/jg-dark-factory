@@ -868,6 +868,7 @@ dependencies = [
  "chrono",
  "df-core",
  "regex",
+ "rusqlite",
  "serde",
  "serde_json",
  "tempfile",

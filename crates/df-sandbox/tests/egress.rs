@@ -40,9 +40,11 @@ fn the_generated_hosts_file_covers_the_allowed_hosts() {
     let p = EgressPolicy::for_roles(&roles, &regs);
     // A fake host resolver: one IP for api.anthropic.com, nothing for the rest.
     let file = egress::hosts_file(&p, "lab-live", |host| {
-        (host == "api.anthropic.com")
-            .then(|| vec!["203.0.113.7".parse::<std::net::IpAddr>().unwrap()])
-            .unwrap_or_default()
+        if host == "api.anthropic.com" {
+            vec!["203.0.113.7".parse::<std::net::IpAddr>().unwrap()]
+        } else {
+            Vec::new()
+        }
     });
     assert!(file.contains("127.0.0.1 localhost"), "{file}");
     assert!(file.contains("127.0.0.1 lab-live"), "{file}");
