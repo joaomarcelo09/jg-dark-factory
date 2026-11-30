@@ -258,7 +258,10 @@ fn worktree_cleanup_after_merge() {
     // still start from develop.
     let script = "set -e; dark-factory project worktree add toy feat; cd /lab/projects/toy/worktrees/feat; test -f a; test ! -e only-on-main; echo y > b; git add b; git -c user.name=a -c user.email=a@l commit -qm b; \
         mkdir -p /lab/cache/target/toy/feat/debug && echo obj > /lab/cache/target/toy/feat/debug/x.o; \
-        dark-factory broker push --project toy --branch df/feat; dark-factory broker pr-create --project toy --branch df/feat --title b --body b; dark-factory broker merge --project toy --pr 1";
+        dark-factory broker push --project toy --branch df/feat; dark-factory broker pr-create --project toy --branch df/feat --title b --body b; dark-factory broker merge --project toy --pr 1; \
+        dark-factory project worktree add toy next; test -f /lab/projects/toy/worktrees/next/b";
+    // The next task starts from develop *with* the merged change (the lab cannot fetch from
+    // GitHub; the broker's mirror brings it in).
     let (out, err, code) = lab.inside(c, script);
     assert_eq!(code, Some(0), "{out}{err}");
     assert!(
