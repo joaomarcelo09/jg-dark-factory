@@ -3,7 +3,7 @@
 use std::process::Command;
 
 use chrono::{Local, Timelike, Utc};
-use df_core::model::{Board, Project, ProjectState};
+use df_core::model::{Board, Project, ProjectState, SpecVersion};
 use df_core::paths::LabPaths;
 use df_hub::mail::{Kind, Mail};
 use df_memory::{Caller, Memory, NewEntry, Scope, Source};
@@ -68,6 +68,11 @@ pub fn add(
         name: name.into(),
         repo: repo.into(),
         spec_sha256: frozen.sha256.clone(),
+        specs: vec![SpecVersion {
+            version: 1,
+            sha256: frozen.sha256.clone(),
+            created: Utc::now().to_rfc3339(),
+        }],
         state: ProjectState::Queued,
         blocked_reason: None,
         coordinator: None,
@@ -100,6 +105,142 @@ pub fn add(
         None,
     );
     Ok(project)
+}
+
+/// Checks that `path` is a spec file under the lab's specs directory, with no `..`.
+fn check_spec_path(lab: &LabPaths, path: &std::path::Path) -> Result<(), String> {
+    use std::path::Component;
+    let specs = lab.specs();
+    if path.components().any(|c| c == Component::ParentDir) {
+        return Err(format!(
+            "spec path {} must not contain \"..\"",
+            path.display()
+        ));
+    }
+    if !path.starts_with(&specs) {
+        return Err(format!(
+            "spec path {} is outside {}; only files under it are accepted",
+            path.display(),
+            specs.display()
+        ));
+    }
+    // Resolve symlinks: the real file must still be under the real specs directory.
+    let real = path
+        .canonicalize()
+        .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    let real_specs = specs.canonicalize().map_err(|e| e.to_string())?;
+    if !real.starts_with(&real_specs) {
+        return Err(format!(
+            "spec path {} resolves outside {}",
+            path.display(),
+            specs.display()
+        ));
+    }
+    Ok(())
+}
+
+/// Adds a new spec version to an existing project: lints and freezes the file, makes it current,
+/// keeps the older versions. On any failure nothing changes on the board.
+pub fn add_version(
+    lab: &LabPaths,
+    name: &str,
+    spec_path: &std::path::Path,
+) -> Result<SpecVersion, String> {
+    check_spec_path(lab, spec_path)?;
+    let mut board = Board::load(&lab.board()).map_err(|e| e.to_string())?;
+    let project = board
+        .get_mut(name)
+        .ok_or_else(|| format!("no project {name}"))?;
+    let text = std::fs::read_to_string(spec_path)
+        .map_err(|e| format!("cannot read {}: {e}", spec_path.display()))?;
+    let frozen = df_core::spec::freeze(&text, &lab.specs()).map_err(|e| e.to_string())?;
+    let version = SpecVersion {
+        version: project.current_spec_version() + 1,
+        sha256: frozen.sha256.clone(),
+        created: Utc::now().to_rfc3339(),
+    };
+    project.specs.push(version.clone());
+    project.spec_sha256 = frozen.sha256.clone();
+    let repo = project.repo.clone();
+    let coordinator = project.coordinator.clone();
+    board.save(&lab.board()).map_err(|e| e.to_string())?;
+    if let Ok(m) = Memory::open(&lab.memory_db()) {
+        let _ = m.add(&Caller::orchestrator(), NewEntry { scope: Scope::Lab, shared: false, source: Source::Spec, title: format!("spec {} of {name} ({repo})", version.version), body: format!("Project {name}, repository {repo}: spec version {} is /lab/specs/{}.md (sha256 {}).", version.version, frozen.sha256, frozen.sha256), links: vec![format!("/lab/specs/{}.md", frozen.sha256)] });
+    }
+    df_core::audit::AuditLog::new(lab.audit())
+        .append(
+            "user",
+            "spec_version_added",
+            serde_json::json!({"project": name, "version": version.version, "spec_sha256": frozen.sha256}),
+        )
+        .ok();
+    let mail = Mail::new(&lab.dir);
+    let _ = mail.send(
+        "user",
+        "orchestrator",
+        &format!(
+            "Spec version {} added to **{name}**: /lab/specs/{}.md (sha256 {}).",
+            version.version, frozen.sha256, frozen.sha256
+        ),
+        Kind::Chat,
+        None,
+    );
+    if let Some(c) = coordinator {
+        let _ = mail.send(
+            "user",
+            &c,
+            &format!(
+                "The current spec of {name} changed to version {} (sha256 {}): read /lab/specs/{}.md.",
+                version.version, frozen.sha256, frozen.sha256
+            ),
+            Kind::Chat,
+            None,
+        );
+    }
+    Ok(version)
+}
+
+/// Handles a spec request from the Orchestrator: adds the version; a failure is mailed to the
+/// Orchestrator.
+pub fn handle_spec_request(
+    lab: &LabPaths,
+    project: &str,
+    spec: &str,
+) -> Result<SpecVersion, String> {
+    let result = add_version(lab, project, std::path::Path::new(spec));
+    if let Err(e) = &result {
+        let _ = Mail::new(&lab.dir).send(
+            "user",
+            "orchestrator",
+            &format!("Adding a spec version to {project} failed: {e}"),
+            Kind::Chat,
+            None,
+        );
+    }
+    result
+}
+
+/// One line of `project list`, with the current spec version.
+pub fn format_project_row(p: &Project) -> String {
+    format!(
+        "{:<20} {:<30} v{:<3} {:?}{}",
+        p.name,
+        p.repo,
+        p.current_spec_version(),
+        p.state,
+        p.blocked_reason
+            .as_ref()
+            .map(|r| format!(" — {r}"))
+            .unwrap_or_default()
+    )
+}
+
+pub fn format_project_list(board: &Board) -> String {
+    board
+        .projects
+        .iter()
+        .map(|p| format_project_row(p) + "\n")
+        .collect()
 }
 
 /// Normalizes a GitHub SSH or HTTPS link to `owner/repo`.

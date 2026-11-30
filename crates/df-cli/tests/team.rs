@@ -414,6 +414,7 @@ fn delivering_a_project_stops_its_coordinator() {
             name: name.into(),
             repo: format!("acme/{name}"),
             spec_sha256: "x".into(),
+            specs: Vec::new(),
             state: df_core::model::ProjectState::InProgress,
             blocked_reason: None,
             coordinator: None,

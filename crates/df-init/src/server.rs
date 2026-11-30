@@ -289,6 +289,22 @@ pub fn handle(sup: &Arc<Supervisor>, caller: &str, req: InitRequest) -> InitRepl
             }
             Ok(r.data)
         }
+        InitRequest::SpecRequest { project, spec } => {
+            let allowed = caller == "host"
+                || sup
+                    .record(caller)
+                    .is_some_and(|r| r.role == Role::Orchestrator);
+            if !allowed {
+                return Err(format!(
+                    "{caller} cannot add a spec version; only the Orchestrator can"
+                ));
+            }
+            let r = hub_call(sup, HubRequest::SpecRequest { project, spec });
+            if !r.ok {
+                return Err(r.error.unwrap_or_default());
+            }
+            Ok(r.data)
+        }
         InitRequest::ProjectSync { project } => {
             if !df_core::paths::valid_name(&project) {
                 return Err(format!("invalid project name \"{project}\""));

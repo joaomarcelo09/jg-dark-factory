@@ -69,6 +69,12 @@ pub enum InitRequest {
     ProjectRequest {
         link: String,
     },
+    /// Asks the host to add a spec version to a project from a file under `/lab/specs`
+    /// (Orchestrator).
+    SpecRequest {
+        project: String,
+        spec: String,
+    },
     /// Updates `origin/<integration branch>` in the agents' clone from the broker's mirror.
     ProjectSync {
         project: String,

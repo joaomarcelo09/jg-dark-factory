@@ -390,6 +390,14 @@ impl Hub {
                     Err(e) => HubReply::err(e),
                 }
             }
+            HubRequest::SpecRequest { project, spec } => {
+                match super::project::handle_spec_request(&self.lab, &project, &spec) {
+                    Ok(v) => HubReply::ok(
+                        json!({"project": project, "version": v.version, "sha256": v.sha256}),
+                    ),
+                    Err(e) => HubReply::err(e),
+                }
+            }
             HubRequest::Roles => HubReply::ok(serde_json::to_value(self.roles()).unwrap()),
             HubRequest::Settings => HubReply::ok(serde_json::to_value(self.settings()).unwrap()),
             HubRequest::Status => HubReply::ok(

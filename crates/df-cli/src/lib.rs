@@ -64,6 +64,10 @@ pub enum ProjectInnerCmd {
     Request {
         link: String,
     },
+    AddVersion {
+        project: String,
+        spec: String,
+    },
     State {
         project: String,
         state: String,
