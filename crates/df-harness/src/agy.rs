@@ -280,6 +280,53 @@ pub fn parse_models(out: &str) -> Vec<Model> {
         .collect()
 }
 
+/// agy 1.5.18 cannot remove its subagent, schedule and knowledge tools (see `docs/spike.md`).
+/// They are denied in the rendered settings and forbidden by the lab standards; when an agent
+/// uses one anyway, everything it creates lands under
+/// `~/.gemini/antigravity-cli/brain/<conversation-id>/` — a **clean run never creates that
+/// directory at all** (its sessions live under `conversations/`). This scan, run by `df-init`
+/// after every agy turn, reports what it finds:
+///
+/// - `brain/<id>/<name>.md` — a knowledge entry;
+/// - `brain/<id>/.system_generated/tasks/*` — a scheduled background task.
+pub fn forbidden_state_created(home: &Path) -> Vec<String> {
+    let brain = home.join(".gemini/antigravity-cli/brain");
+    let mut found = Vec::new();
+    let Ok(convs) = std::fs::read_dir(&brain) else {
+        return found;
+    };
+    for conv in convs.flatten() {
+        let dir = conv.path();
+        let rel = format!("brain/{}", conv.file_name().to_string_lossy());
+        let knowledge = std::fs::read_dir(&dir)
+            .map(|entries| {
+                entries
+                    .flatten()
+                    .filter(|e| {
+                        let n = e.file_name();
+                        let n = n.to_string_lossy();
+                        !n.starts_with('.')
+                            && n.ends_with(".md")
+                            && !n.ends_with(".md.metadata.json")
+                    })
+                    .count()
+            })
+            .unwrap_or(0);
+        if knowledge > 0 {
+            found.push(format!("{rel}: knowledge entries ({knowledge})"));
+        }
+        let tasks = dir.join(".system_generated/tasks");
+        if let Ok(ts) = std::fs::read_dir(&tasks) {
+            let n = ts.flatten().count();
+            if n > 0 {
+                found.push(format!("{rel}: scheduled background tasks ({n})"));
+            }
+        }
+    }
+    found.sort();
+    found
+}
+
 /// agy's stream-json live protocol: `{"event":"user","message":{"content":..}}` in,
 /// `init` / `step_update` / `result` events out.
 pub struct AgyStream {

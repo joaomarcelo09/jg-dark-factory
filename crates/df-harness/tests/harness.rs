@@ -263,6 +263,67 @@ fn conformance_ordinary_failures_are_not_usage_limits() {
 }
 
 #[test]
+fn agy_forbidden_state_is_detected_after_a_turn() {
+    use df_harness::agy;
+
+    fn write(home: &Path, rel: &str) {
+        let p = home.join(rel);
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        fs::write(p, "x").unwrap();
+    }
+
+    // A clean run: only the conversation store, no brain directory at all.
+    let clean = tempfile::tempdir().unwrap();
+    write(
+        clean.path(),
+        ".gemini/antigravity-cli/conversations/9bd943d4.db",
+    );
+    assert!(
+        agy::forbidden_state_created(clean.path()).is_empty(),
+        "a clean run must report nothing"
+    );
+    // A missing home is not an error either.
+    assert!(agy::forbidden_state_created(Path::new("/nonexistent")).is_empty());
+
+    // agy's unremovable tools (seen live, agy 1.5.18) create knowledge entries and scheduled
+    // background tasks under brain/<conversation-id>/.
+    let used = tempfile::tempdir().unwrap();
+    let conv = ".gemini/antigravity-cli/brain/4d8920f7";
+    write(used.path(), &format!("{conv}/probe-knowledge-entry.md"));
+    write(
+        used.path(),
+        &format!("{conv}/probe-knowledge-entry.md.metadata.json"),
+    );
+    write(
+        used.path(),
+        &format!("{conv}/.system_generated/tasks/task-3.log"),
+    );
+    write(
+        used.path(),
+        &format!("{conv}/.system_generated/messages/ad24e44a.json"),
+    );
+    let found = agy::forbidden_state_created(used.path());
+    assert_eq!(found.len(), 2, "{found:?}");
+    assert!(
+        found.iter().any(|f| f.contains("knowledge entries (1)")),
+        "{found:?}"
+    );
+    assert!(
+        found
+            .iter()
+            .any(|f| f.contains("scheduled background tasks (1)")),
+        "{found:?}"
+    );
+    // The report is sanitized: relative brain paths only, no home path, no content.
+    let home = used.path().display().to_string();
+    for f in &found {
+        assert!(f.starts_with("brain/"), "{f}");
+        assert!(!f.contains(&home), "{f}");
+        assert!(!f.contains("probe-knowledge-entry"), "{f}");
+    }
+}
+
+#[test]
 fn opencode_login_lives_in_the_credential_db() {
     use df_harness::opencode;
     // A user home whose `opencode.db` holds the login — and a session that must never leave it.

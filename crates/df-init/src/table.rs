@@ -38,6 +38,9 @@ pub struct AgentRecord {
     pub last_event: Option<String>,
     #[serde(default)]
     pub result: Option<String>,
+    /// Sanitized supervisor findings (for example agy orchestration state), shown in status.
+    #[serde(default)]
+    pub warnings: Vec<String>,
 }
 
 impl AgentRecord {
@@ -61,6 +64,7 @@ impl AgentRecord {
             restarts: self.restarts,
             started_by: Some(self.started_by.clone()),
             cwd: Some(self.cwd.clone()),
+            warnings: self.warnings.clone(),
         }
     }
 }

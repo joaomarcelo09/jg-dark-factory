@@ -42,6 +42,12 @@ pub enum HubRequest {
         exit_code: Option<i32>,
         detail: String,
     },
+    /// A sanitized finding the supervisor wants in the lab's `supervisor.log` (owner-only),
+    /// for example agy orchestration state found after a turn.
+    SupervisorNote {
+        agent: String,
+        detail: String,
+    },
     MailSend {
         from: String,
         to: String,

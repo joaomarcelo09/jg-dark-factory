@@ -74,7 +74,12 @@ are bind-mounted read-only. Specifics:
 - agy 1.5.18 cannot remove built-in tools by config: `invoke_subagent`, `define_subagent`,
   `manage_subagents`, `schedule`, `manage_task`, `delete_knowledge`, `send_message` stay listed even
   with a `permissions` deny. The lab standards forbid them, and `native_features_off` checks
-  afterwards that no agy subagent, schedule or knowledge state exists in the agent home.
+  afterwards that no agy subagent, schedule or knowledge state exists in the agent home. Since the
+  spike, `df-init` also scans every agy turn: those tools, when used, create state under
+  `~/.gemini/antigravity-cli/brain/<conversation-id>/` (knowledge `*.md` entries,
+  `.system_generated/tasks/*` scheduled tasks) — a clean run never creates that directory at all.
+  Findings go to `supervisor.log` and the agent's status warnings. Re-check each new agy version
+  for a way to remove the tools; until one exists, this check is the safety net.
 - Account-level features that follow the login (Claude account skills `anthropic-skills:*`) are
   hidden by `--disable-slash-commands`; Codex `apps` (connectors) are disabled by feature flag.
 - Codex: `codex login status` reports "Logged in" even when the stored token can no longer be
