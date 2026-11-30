@@ -126,6 +126,24 @@ fn project_request_name_clash() {
 }
 
 #[test]
+fn project_request_failure_cleans_up() {
+    let tmp = tempfile::tempdir().unwrap();
+    let lab = lab(tmp.path());
+    let link = "https://github.com/owner/demo";
+    let res = handle_project_request(&lab, link, Some("/nonexistent"));
+    assert!(res.is_err());
+    assert!(!lab.dir.join("intake/demo.md").exists());
+    let board = Board::load(&lab.board()).unwrap();
+    assert!(board.get("demo").is_none());
+    let mails = Mail::new(&lab.dir).read("orchestrator");
+    assert!(
+        mails
+            .iter()
+            .any(|m| m.to == "orchestrator" && m.body.contains("Project intake failed for"))
+    );
+}
+
+#[test]
 fn project_request_non_orchestrator_rejected() {
     let tmp = tempfile::tempdir().unwrap();
     let paths = df_init::InitPaths {
@@ -171,9 +189,17 @@ fn project_request_no_clone_from_field() {
     );
     // A smuggled clone_from is ignored, never honoured.
     let smuggled = serde_json::json!({"op": "project_request", "link": "l", "clone_from": "/etc"});
-    if let Ok(df_init::proto::InitRequest::ProjectRequest { link }) =
-        serde_json::from_value(smuggled)
-    {
-        assert_eq!(link, "l");
-    }
+    let init_req: df_init::proto::InitRequest = serde_json::from_value(smuggled.clone())
+        .expect("deserializing InitRequest::ProjectRequest with ignored field");
+    let df_init::proto::InitRequest::ProjectRequest { link } = init_req else {
+        panic!("expected InitRequest::ProjectRequest");
+    };
+    assert_eq!(link, "l");
+
+    let hub_req: df_hub::proto::HubRequest = serde_json::from_value(smuggled)
+        .expect("deserializing HubRequest::ProjectRequest with ignored field");
+    let df_hub::proto::HubRequest::ProjectRequest { link } = hub_req else {
+        panic!("expected HubRequest::ProjectRequest");
+    };
+    assert_eq!(link, "l");
 }

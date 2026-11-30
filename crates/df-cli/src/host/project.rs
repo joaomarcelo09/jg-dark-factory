@@ -174,9 +174,7 @@ pub fn handle_project_request(
         std::fs::write(&spec_path, generate_registration_spec(&name, &repo))
             .map_err(|e| e.to_string())?;
         let added = add(lab, &name, &repo, &spec_path, clone_from);
-        if added.is_err() {
-            let _ = std::fs::remove_file(&spec_path);
-        }
+        let _ = std::fs::remove_file(&spec_path);
         added
     })();
     if let Err(e) = &result {
