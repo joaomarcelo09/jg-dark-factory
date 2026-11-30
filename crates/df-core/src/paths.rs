@@ -89,6 +89,14 @@ pub struct LabPaths {
 }
 
 impl LabPaths {
+    /// The lab's cgroup leaf, `lab-<name>-<hash>`: the hash of the lab directory keeps two state
+    /// roots (the user's lab and a test or e2e lab of the same name) out of each other's cgroup.
+    pub fn cgroup_name(&self) -> String {
+        use sha2::{Digest, Sha256};
+        let digest = Sha256::digest(self.dir.as_os_str().as_encoded_bytes());
+        let hex: String = digest[..4].iter().map(|b| format!("{b:02x}")).collect();
+        format!("lab-{}-{hex}", self.name)
+    }
     pub fn status(&self) -> PathBuf {
         self.dir.join("status.json")
     }
@@ -200,6 +208,22 @@ pub fn repo_dir(project: &str) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn same_lab_name_in_two_state_roots_gets_two_cgroups() {
+        let lab = |dir: &str| LabPaths {
+            dir: PathBuf::from(dir),
+            name: "main".into(),
+        };
+        let user = lab("/home/u/.local/state/dark-factory/labs/main").cgroup_name();
+        let e2e = lab("/tmp/df-e2e-1/state/labs/main").cgroup_name();
+        assert_ne!(user, e2e);
+        assert!(user.starts_with("lab-main-") && user.len() == "lab-main-".len() + 8);
+        assert_eq!(
+            user,
+            lab("/home/u/.local/state/dark-factory/labs/main").cgroup_name()
+        );
+    }
 
     #[test]
     fn names_are_validated() {

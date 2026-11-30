@@ -124,7 +124,9 @@ pub fn stop(state: &StatePaths, lab_name: &str, timeout: Duration) -> Result<Lab
         // Nothing runs: reclaim what a crash left and report stopped.
         let _ = df_sandbox::recovery::reclaim(
             &lab,
-            df_sandbox::cgroup::lab_path(lab_name).ok().as_deref(),
+            df_sandbox::cgroup::lab_path(&lab.cgroup_name())
+                .ok()
+                .as_deref(),
         );
         let mut st = LabStatus::load(&lab.status())
             .ok()

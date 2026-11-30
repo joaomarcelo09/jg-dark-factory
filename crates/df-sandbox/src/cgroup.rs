@@ -1,5 +1,6 @@
 //! Hard limits through cgroup v2, in the user's delegated subtree
-//! (`/sys/fs/cgroup/.../user@<uid>.service/dark-factory.slice/lab-<name>`).
+//! (`/sys/fs/cgroup/.../user@<uid>.service/dark-factory.slice/<leaf>`, the leaf from
+//! `LabPaths::cgroup_name`).
 
 use std::fs;
 use std::io;
@@ -29,11 +30,9 @@ pub fn delegated_base() -> io::Result<PathBuf> {
     )))
 }
 
-/// The lab's cgroup path (it may not exist yet).
-pub fn lab_path(lab: &str) -> io::Result<PathBuf> {
-    Ok(delegated_base()?
-        .join("dark-factory.slice")
-        .join(format!("lab-{lab}")))
+/// A lab's cgroup path from its leaf name (it may not exist yet).
+pub fn lab_path(leaf: &str) -> io::Result<PathBuf> {
+    Ok(delegated_base()?.join("dark-factory.slice").join(leaf))
 }
 
 fn enable_controllers(dir: &Path) -> io::Result<()> {
@@ -54,8 +53,8 @@ fn enable_controllers(dir: &Path) -> io::Result<()> {
 }
 
 /// Creates (or reuses) the lab's cgroup and applies the limits.
-pub fn create(lab: &str, limits: &CgroupLimits) -> io::Result<PathBuf> {
-    let path = lab_path(lab)?;
+pub fn create(leaf: &str, limits: &CgroupLimits) -> io::Result<PathBuf> {
+    let path = lab_path(leaf)?;
     let slice = path
         .parent()
         .expect("lab cgroup has a parent")
