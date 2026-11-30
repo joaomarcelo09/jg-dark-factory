@@ -394,13 +394,7 @@ pub fn handle(sup: &Arc<Supervisor>, caller: &str, req: InitRequest) -> InitRepl
                     wt.to_str().unwrap_or_default(),
                 ],
             )?;
-            let _ = std::fs::remove_dir_all(
-                sup.paths
-                    .lab
-                    .join("cache/target")
-                    .join(&project)
-                    .join(&name),
-            );
+            // Build output is the project's shared cache (/lab/cache/target/<project>): it stays.
             Ok(json!({"removed": format!("/lab/projects/{project}/worktrees/{name}")}))
         }
         InitRequest::MailSend { to, body, question } => {
