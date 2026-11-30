@@ -308,7 +308,7 @@ impl Lab {
 impl Drop for Lab {
     fn drop(&mut self) {
         let _ = self.cmd(&["lab", "stop", "--timeout", "30"]);
-        if let Ok(cg) = df_sandbox::cgroup::lab_path(&self.name) {
+        if let Ok(cg) = df_sandbox::cgroup::lab_path(&self.paths.cgroup_name()) {
             let _ = df_sandbox::cgroup::remove(&cg);
         }
     }
