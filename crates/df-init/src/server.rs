@@ -258,14 +258,36 @@ pub fn handle(sup: &Arc<Supervisor>, caller: &str, req: InitRequest) -> InitRepl
                 );
             }
             let branch = branch.unwrap_or_else(|| format!("df/{name}"));
+            // A new task branch starts from the integration branch, never from whatever the
+            // clone has checked out (the GitHub default branch, or nothing at all).
+            let ib = sup.integration_branch();
+            let start = [format!("origin/{ib}"), ib.clone()]
+                .into_iter()
+                .find(|r| {
+                    git(
+                        &repo,
+                        &[
+                            "rev-parse",
+                            "--verify",
+                            "--quiet",
+                            &format!("{r}^{{commit}}"),
+                        ],
+                    )
+                    .is_ok()
+                })
+                .ok_or_else(|| {
+                    format!("project {project} has no {ib} branch to start a task from")
+                })?;
             git(
                 &repo,
                 &[
                     "worktree",
                     "add",
+                    "--no-track",
                     "-b",
                     &branch,
                     wt.to_str().unwrap_or_default(),
+                    &start,
                 ],
             )
             .or_else(|_| {

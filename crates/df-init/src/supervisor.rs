@@ -1490,7 +1490,13 @@ impl Supervisor {
         if paused {
             return;
         }
-        st.pause_until = None;
+        if st.pause_until.take().is_some() {
+            // The pause just ended: have the host update the lab status before work resumes,
+            // so nothing is answered while the status still reads paused.
+            drop(st);
+            let _ = hub(&self.paths, &HubRequest::Heartbeat);
+            st = self.lock();
+        }
         let names: Vec<String> = st.run.keys().cloned().collect();
         for name in names {
             let Some(rt) = st.run.get_mut(&name) else {
@@ -1900,6 +1906,12 @@ impl Supervisor {
     /// Lab Stop: every live session finishes its current turn (up to a timeout), then every agent
     /// is stopped (closed stdin, SIGTERM, SIGKILL). Files are kept; live sessions that were running
     /// are marked to resume at the next start.
+    /// The branch task branches start from and pull requests target (`develop` by default).
+    pub fn integration_branch(&self) -> String {
+        self.refresh_settings();
+        self.lock().settings.broker.integration_branch.clone()
+    }
+
     pub fn shutdown(self: &Arc<Self>) {
         let (turn_timeout, grace) = {
             let mut st = self.lock();

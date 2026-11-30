@@ -222,7 +222,9 @@ fn worktree_cleanup_after_merge() {
         )
     };
     sh(&format!(
-        "git init -q --bare {r} && git init -q -b main {s} && cd {s} && echo x > a && git add a && git -c user.name=t -c user.email=t@l commit -qm i && git push -q {r} main && git push -q {r} main:develop",
+        "git init -q --bare {r} && git init -q -b main {s} && cd {s} && echo x > a && git add a && git -c user.name=t -c user.email=t@l commit -qm i && git push -q {r} main && git push -q {r} main:develop && \
+         echo m > only-on-main && git add only-on-main && git -c user.name=t -c user.email=t@l commit -qm m && git push -q {r} main && \
+         git -C {r} symbolic-ref HEAD refs/heads/trunk",
         r = remote.display(),
         s = seed.display()
     ));
@@ -252,7 +254,9 @@ fn worktree_cleanup_after_merge() {
     ]);
     lab.wait_agent("coordinator-toy", |s| s == AgentState::Idle, 20);
     let c = "coordinator-toy";
-    let script = "set -e; dark-factory project worktree add toy feat; cd /lab/projects/toy/worktrees/feat; echo y > b; git add b; git -c user.name=a -c user.email=a@l commit -qm b; \
+    // The remote's HEAD names no branch and main is ahead of develop: the task branch must
+    // still start from develop.
+    let script = "set -e; dark-factory project worktree add toy feat; cd /lab/projects/toy/worktrees/feat; test -f a; test ! -e only-on-main; echo y > b; git add b; git -c user.name=a -c user.email=a@l commit -qm b; \
         mkdir -p /lab/cache/target/toy/feat/debug && echo obj > /lab/cache/target/toy/feat/debug/x.o; \
         dark-factory broker push --project toy --branch df/feat; dark-factory broker pr-create --project toy --branch df/feat --title b --body b; dark-factory broker merge --project toy --pr 1";
     let (out, err, code) = lab.inside(c, script);

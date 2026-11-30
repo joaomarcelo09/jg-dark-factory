@@ -132,10 +132,42 @@ fn under(root: &Path, inside: &Path) -> PathBuf {
     root.join(inside.strip_prefix("/").unwrap_or(inside))
 }
 
+/// Follows symlinks in the last component of `path` (a path under `root`) the way they resolve
+/// **inside** the container: an absolute link target is taken relative to `root`, and `..` never
+/// climbs above it. Setup runs before `pivot_root`, so letting the kernel follow such a link (for
+/// example `/etc/resolv.conf -> /run/systemd/resolve/stub-resolv.conf`) would reach the host's file:
+/// the mount would land outside the container, or fail when the host has no such file.
+pub(crate) fn resolve_in_root(root: &Path, path: &Path) -> PathBuf {
+    let mut cur = path.to_path_buf();
+    for _ in 0..16 {
+        let Ok(link) = fs::read_link(&cur) else {
+            return cur;
+        };
+        let base = if link.is_absolute() {
+            PathBuf::from("/")
+        } else {
+            let parent = cur.parent().unwrap_or(root);
+            Path::new("/").join(parent.strip_prefix(root).unwrap_or(Path::new("")))
+        };
+        let mut inside = PathBuf::from("/");
+        for c in base.join(&link).components() {
+            match c {
+                std::path::Component::ParentDir => {
+                    inside.pop();
+                }
+                std::path::Component::Normal(n) => inside.push(n),
+                _ => {}
+            }
+        }
+        cur = under(root, &inside);
+    }
+    cur
+}
+
 /// Binds one pinned source by path, inside the current (new) mount namespace, and checks that the
 /// target now has the pinned identity.
 fn bind_pinned(root: &Path, p: &Pinned) -> Result<(), SetupError> {
-    let target = under(root, &p.bind.target);
+    let target = resolve_in_root(root, &under(root, &p.bind.target));
     if p.is_dir {
         sys(
             format!("mkdir {}", target.display()),
@@ -487,5 +519,41 @@ fn wait_init(child: Pid) -> i32 {
             Err(nix::Error::EINTR) => continue,
             Err(_) => return 125,
         }
+    }
+}
+
+#[cfg(test)]
+mod resolve_tests {
+    use super::resolve_in_root;
+    use std::os::unix::fs::symlink;
+
+    #[test]
+    fn symlinks_resolve_inside_the_root() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path();
+        std::fs::create_dir_all(root.join("etc")).unwrap();
+        // Absolute (Arch) and relative (Ubuntu) forms of the systemd-resolved link.
+        symlink(
+            "/run/systemd/resolve/stub-resolv.conf",
+            root.join("etc/abs"),
+        )
+        .unwrap();
+        symlink(
+            "../run/systemd/resolve/stub-resolv.conf",
+            root.join("etc/rel"),
+        )
+        .unwrap();
+        symlink("../../../../escape", root.join("etc/up")).unwrap();
+        let want = root.join("run/systemd/resolve/stub-resolv.conf");
+        assert_eq!(resolve_in_root(root, &root.join("etc/abs")), want);
+        assert_eq!(resolve_in_root(root, &root.join("etc/rel")), want);
+        assert_eq!(
+            resolve_in_root(root, &root.join("etc/up")),
+            root.join("escape")
+        );
+        assert_eq!(
+            resolve_in_root(root, &root.join("etc/plain")),
+            root.join("etc/plain")
+        );
     }
 }
