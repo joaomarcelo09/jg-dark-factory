@@ -102,7 +102,14 @@ fn streaming_exec_process_dies_with_the_container() {
     assert!(!before.is_empty(), "sleeper visible from the host");
     let r = c.stop(Duration::from_secs(1));
     assert!(r.graceful || r.forced);
-    std::thread::sleep(Duration::from_millis(200));
+    // The kernel kills the namespace's processes when its init dies; on a loaded machine that
+    // takes more than a moment, so wait for it rather than sleep a fixed time.
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while before.iter().any(|p| df_core::fsutil::pid_alive(*p))
+        && std::time::Instant::now() < deadline
+    {
+        std::thread::sleep(Duration::from_millis(50));
+    }
     for pid in before {
         assert!(
             !df_core::fsutil::pid_alive(pid),
