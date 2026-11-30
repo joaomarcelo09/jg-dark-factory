@@ -183,6 +183,19 @@ pub fn spawn_tracked(cmd: &mut Command) -> io::Result<std::process::Child> {
     Ok(child)
 }
 
+/// `Command::output` for a child of the init: tracked, so the orphan reaper cannot reap it
+/// before its own wait (which then fails with ECHILD, "No child processes").
+pub fn output_tracked(cmd: &mut Command) -> io::Result<std::process::Output> {
+    cmd.stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let child = spawn_tracked(cmd)?;
+    let pid = child.id() as i32;
+    let out = child.wait_with_output();
+    untrack(pid);
+    out
+}
+
 pub fn untrack(pid: i32) {
     TRACKED
         .lock()
