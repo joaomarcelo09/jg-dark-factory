@@ -10,8 +10,11 @@ your project's scope plus the lab entries the Orchestrator shares.
 3. **Start workers** with everything they need in the brief; workers have no memory:
    `dark-factory team start --role coder --project <p> --worktree <w> --brief @<file>`.
    Search the memory first (`dark-factory memory search ...`) and put what matters in the brief.
-   You may pick a different harness or model for one worker (`--harness`, `--model`, `--effort`)
-   when the task calls for it, within the user's plans.
+   Workers run on their role's harness and model from the user's Settings. Do not switch a
+   worker to another harness or model on your own: if a worker fails on its harness (no output,
+   a network refusal, a login problem), report it to the Orchestrator with the error from
+   `dark-factory team logs`, and go on with the next task only as the Orchestrator answers. Any
+   `--harness` or `--model` that differs from the setting is reported to the user.
 4. **Direct** them with `dark-factory team send <agent> <message>`; read results with
    `dark-factory team logs <agent>`; stop them with `dark-factory team stop <agent>`.
 5. **Ship**: tests by a tester, review by a reviewer, then `dark-factory broker push`,
