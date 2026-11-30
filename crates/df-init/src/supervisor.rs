@@ -1490,7 +1490,13 @@ impl Supervisor {
         if paused {
             return;
         }
-        st.pause_until = None;
+        if st.pause_until.take().is_some() {
+            // The pause just ended: have the host update the lab status before work resumes,
+            // so nothing is answered while the status still reads paused.
+            drop(st);
+            let _ = hub(&self.paths, &HubRequest::Heartbeat);
+            st = self.lock();
+        }
         let names: Vec<String> = st.run.keys().cloned().collect();
         for name in names {
             let Some(rt) = st.run.get_mut(&name) else {
