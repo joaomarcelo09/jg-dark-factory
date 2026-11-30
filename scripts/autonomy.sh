@@ -19,7 +19,14 @@ usage-limit)
 reboot)
   if [[ "${2:-}" == --verify ]]; then
     [[ "$(systemctl --user is-active dark-factory.service)" == active ]] || fail "dark-factory.service is not active after the reboot"
-    systemctl --user list-timers dark-factory-watchdog.timer | grep -q dark-factory-watchdog || fail "watchdog timer missing"
+    # The timer unit can take a moment to appear in list-timers right after login: retry briefly
+    # instead of failing a healthy boot.
+    ok=""
+    for _ in $(seq 1 30); do
+      if systemctl --user list-timers dark-factory-watchdog.timer | grep -q dark-factory-watchdog; then ok=1; break; fi
+      sleep 1
+    done
+    [[ -n "$ok" ]] || fail "watchdog timer missing"
     st=$(dark-factory lab status --json); python3 -c "import json,sys;d=json.loads(sys.argv[1]);o=[a for a in d['agents'] if a['name']=='orchestrator'][0];sys.exit(0 if o['state']=='idle' else 1)" "$st" || fail "Orchestrator not idle: $st"
     sum=$(cat "${XDG_STATE_HOME:-$HOME/.local/state}/dark-factory/reboot-check.txt")
     [[ -e "$sum" ]] || fail "lab file $sum lost"
