@@ -279,6 +279,19 @@ impl Broker<'_> {
                         self.integration_branch
                     ));
                 }
+                let ci = ci_summary(&gh(&[
+                    "pr",
+                    "view",
+                    &pr.to_string(),
+                    "--json",
+                    "statusCheckRollup",
+                ])?)?;
+                if ci.verdict != CiVerdict::Pass {
+                    return Err(format!(
+                        "PR #{pr} is not green, so the factory does not merge it; fix it (`broker ci-logs {pr}`) or escalate to the Orchestrator.\n{}",
+                        ci.text
+                    ));
+                }
                 let head = gh(&[
                     "pr",
                     "view",
@@ -297,25 +310,163 @@ impl Broker<'_> {
                 ])?;
                 Ok(format!("{out}\nmerged-branch: {}", head.trim()))
             }
-            BrokerRequest::CiStatus { pr, .. } => gh(&["pr", "checks", &pr.to_string()]),
-            BrokerRequest::CiLogs { pr, .. } => {
-                let run = gh(&[
+            BrokerRequest::CiStatus { pr, .. } => {
+                let ci = ci_summary(&gh(&[
                     "pr",
                     "view",
                     &pr.to_string(),
                     "--json",
                     "statusCheckRollup",
-                    "--jq",
-                    "[.statusCheckRollup[] | select(.conclusion==\"FAILURE\") | .detailsUrl][0]",
-                ])?;
-                let id = run
-                    .trim()
-                    .rsplit('/')
-                    .find(|p| p.chars().all(|c| c.is_ascii_digit()) && !p.is_empty())
-                    .ok_or("no failed run found for this PR")?
-                    .to_string();
-                gh(&["run", "view", &id, "--log-failed"])
+                ])?)?;
+                Ok(ci.text)
+            }
+            BrokerRequest::CiLogs { pr, .. } => {
+                let ci = ci_summary(&gh(&[
+                    "pr",
+                    "view",
+                    &pr.to_string(),
+                    "--json",
+                    "statusCheckRollup",
+                ])?)?;
+                let url = ci
+                    .failed_urls
+                    .iter()
+                    .find_map(|u| run_and_job(u))
+                    .ok_or_else(|| {
+                        format!("no failed GitHub Actions run on PR #{pr}\n{}", ci.text)
+                    })?;
+                let (run, job) = url;
+                let mut args = vec!["run", "view", run.as_str()];
+                if let Some(job) = &job {
+                    args.extend(["--job", job.as_str()]);
+                }
+                args.push("--log-failed");
+                Ok(tail_lines(&gh(&args)?, CI_LOG_LINES))
             }
         }
     }
+}
+
+/// How many trailing lines of a failed CI log reach the agent: the error is at the end, and a
+/// whole log would flood its context.
+pub const CI_LOG_LINES: usize = 300;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CiVerdict {
+    Pass,
+    Pending,
+    Fail,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CiSummary {
+    pub verdict: CiVerdict,
+    /// First line `ci: pass|pending|fail|none`, then one line per check.
+    pub text: String,
+    pub failed_urls: Vec<String>,
+}
+
+/// Reads `gh pr view --json statusCheckRollup`: check runs (`status`, `conclusion`) and commit
+/// statuses (`state`). No check at all counts as pass: the repository has no CI to wait for.
+pub fn ci_summary(json: &str) -> Result<CiSummary, String> {
+    let v: serde_json::Value =
+        serde_json::from_str(json).map_err(|e| format!("unreadable check status from gh: {e}"))?;
+    let checks = v
+        .get("statusCheckRollup")
+        .and_then(|c| c.as_array())
+        .cloned()
+        .unwrap_or_default();
+    let field = |c: &serde_json::Value, k: &str| {
+        c.get(k)
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .to_ascii_uppercase()
+    };
+    let (mut fail, mut pending) = (false, false);
+    let mut lines = Vec::new();
+    let mut failed_urls = Vec::new();
+    for c in &checks {
+        let name = c
+            .get("name")
+            .or_else(|| c.get("context"))
+            .and_then(|x| x.as_str())
+            .unwrap_or("check");
+        let url = c
+            .get("detailsUrl")
+            .or_else(|| c.get("targetUrl"))
+            .and_then(|x| x.as_str())
+            .unwrap_or("");
+        let (status, conclusion, state) = (
+            field(c, "status"),
+            field(c, "conclusion"),
+            field(c, "state"),
+        );
+        let word = if matches!(
+            conclusion.as_str(),
+            "FAILURE" | "CANCELLED" | "TIMED_OUT" | "ACTION_REQUIRED" | "STARTUP_FAILURE"
+        ) || matches!(state.as_str(), "FAILURE" | "ERROR")
+        {
+            fail = true;
+            failed_urls.push(url.to_string());
+            "fail"
+        } else if (!status.is_empty() && status != "COMPLETED")
+            || matches!(state.as_str(), "PENDING" | "EXPECTED")
+        {
+            pending = true;
+            "pending"
+        } else {
+            "pass"
+        };
+        lines.push(format!("{word}\t{name}\t{url}"));
+    }
+    let verdict = if fail {
+        CiVerdict::Fail
+    } else if pending {
+        CiVerdict::Pending
+    } else {
+        CiVerdict::Pass
+    };
+    let head = match (verdict, checks.is_empty()) {
+        (CiVerdict::Pass, true) => "ci: none (no checks on this PR)",
+        (CiVerdict::Pass, false) => "ci: pass",
+        (CiVerdict::Pending, _) => "ci: pending",
+        (CiVerdict::Fail, _) => "ci: fail",
+    };
+    let mut text = head.to_string();
+    for l in lines {
+        text.push('\n');
+        text.push_str(&l);
+    }
+    Ok(CiSummary {
+        verdict,
+        text,
+        failed_urls,
+    })
+}
+
+/// The run id, and the job id when present, of a GitHub Actions URL such as
+/// `https://github.com/o/r/actions/runs/<run>/job/<job>`.
+pub fn run_and_job(url: &str) -> Option<(String, Option<String>)> {
+    let parts: Vec<&str> = url.split('/').collect();
+    let after = |key: &str| {
+        parts
+            .iter()
+            .position(|p| *p == key)
+            .and_then(|i| parts.get(i + 1))
+            .filter(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()))
+            .map(|p| p.to_string())
+    };
+    Some((after("runs")?, after("job")))
+}
+
+fn tail_lines(text: &str, n: usize) -> String {
+    let lines: Vec<&str> = text.lines().collect();
+    if lines.len() <= n {
+        return text.to_string();
+    }
+    format!(
+        "[{} earlier lines cut]\n{}",
+        lines.len() - n,
+        lines[lines.len() - n..].join("\n")
+    )
 }
