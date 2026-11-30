@@ -14,11 +14,14 @@ Recorded output lives, sanitized, in `crates/df-harness/tests/fixtures/<harness>
 
 ## Live mode
 
+Recorded live on 2026-11-30 from the subscription logins; sanitized fixtures in
+`crates/df-harness/tests/fixtures/`.
+
 | Harness | Command | Protocol |
 |---|---|---|
 | Claude Code | `claude -p --input-format stream-json --output-format stream-json --verbose --session-id <uuid>` / `--resume <uuid>` | in: `{"type":"user","message":{"role":"user","content":"..."}}`; out: `system/init`, `assistant`, `rate_limit_event`, `result` (one per turn) |
-| agy | `agy --input-format stream-json --output-format stream-json --print=` (`--conversation <id>` to resume) | in: `{"event":"user","message":{"content":"..."}}`; out: `init` (with `conversation_id`), `step_update`, `result` per turn. `-p` must come last as `--print=` or it swallows the next flag. |
-| OpenCode | `opencode acp` | ACP (JSON-RPC 2.0): `initialize`, `session/new` or `session/load`, `session/set_config_option` (`model`, `effort`), `session/prompt`; `session/update` notifications; `session/request_permission` answered by the adapter with the allow option. |
+| agy | `agy --input-format stream-json --output-format stream-json --print=` (`--conversation <id>` to resume) | in: `{"event":"user","message":{"content":"..."}}`; out: `init` (with `conversation_id` and the full tool list), `step_update`, `result` per turn. `-p` must come last as `--print=` or it swallows the next flag. |
+| OpenCode | `opencode acp` | ACP (JSON-RPC 2.0): `initialize`, `session/new` or `session/load`, `session/set_config_option` (`model`, `effort`), `session/prompt`; `session/update` notifications (`available_commands_update`, `config_option_update`, `tool_call*`, `agent_message_chunk`, `usage_update`); `session/request_permission` answered by the adapter with the allow_always option. `session/set_config_option` confirmed live: it sets `model` and `effort`, and the session's replies carry the chosen model. |
 | Codex | `codex app-server` | JSON-RPC: `initialize`, `thread/start` or `thread/resume`, `turn/start`; notifications `item/agentMessage/delta`, `thread/tokenUsage/updated`, `turn/completed` (with `error.codexErrorInfo = "usageLimitExceeded"` on plan limits), `account/rateLimits/updated`. |
 
 ## One-shot mode
@@ -86,3 +89,21 @@ are bind-mounted read-only. Specifics:
   refreshed (seen on the spike machine). Only a real turn detects it; `doctor --probe` runs one.
   A `turn.failed` saying "could not be refreshed" is reported as a login problem with the reason
   (`df-harness::codex::login_problem`), never as a generic failure.
+
+## Live-run confirmations (2026-11-30)
+
+Every live mode passed on the subscription logins: `scripts/live-harness.sh` basic,
+`--full-allow`, `--profile-isolation`, `--native-features-off` and `--lead` on **OpenCode** and
+on **agy**; `scripts/live-memory.sh` and `--shared` (with `DF_TEAM_HARNESS=opencode`).
+Specifically confirmed:
+
+- OpenCode `session/set_config_option` sets `model` and `effort` (the session's replies carry
+  the chosen model); `session/load` resumes across Stop and Start with the same session id and
+  no `resume failed`; with the lab's rendered config no permission request ever appears, and the
+  one recorded (bash set to ask) is answered with allow_always.
+- agy follows the lab instructions in the first message of a session and resumes with
+  `--conversation <id>`; its unremovable tools are denied at execution time (a clean lab run
+  creates no `brain/` state; the host probe shows what using them would create, and `df-init`
+  now reports it).
+- The lab container's `/etc/hosts` holds every allowed host resolved on the host, and `npm pack`
+  through the egress proxy works on both harnesses.

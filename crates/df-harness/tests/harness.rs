@@ -619,18 +619,19 @@ fn full_allow_config_denies_nothing() {
 
 #[test]
 fn full_allow_live_protocols_answer_permission_requests_with_allow() {
-    // OpenCode ACP
+    // OpenCode ACP: a recorded `session/request_permission` (bash set to ask) is answered with
+    // the allow_always option, never cancelled and never left hanging.
     let h = adapter(HarnessId::OpenCode);
     let (written, _) = replay(
         h.as_ref(),
         SessionStart::New { id: "x".into() },
-        "acp-live.jsonl",
+        "acp-permission.jsonl",
     );
     let answer = written
         .iter()
-        .find(|w| w.contains("\"id\":9"))
+        .find(|w| w.contains("\"id\":0") && w.contains("selected"))
         .expect("permission request answered");
-    assert!(answer.contains("\"always\""), "{answer}");
+    assert!(answer.contains("always"), "{answer}");
     // Codex app-server
     let h = adapter(HarnessId::Codex);
     let (written, _) = replay(
