@@ -146,23 +146,28 @@ impl Hub {
                 control.expire(now);
                 let h: HarnessId = harness.parse().unwrap_or(HarnessId::ClaudeCode);
                 let throttle = UsageMeter::new(self.lab.usage()).throttle(h, &settings.usage, now);
-                let mut max = settings.limits.max_agents;
-                if worker {
-                    max = max.min(
-                        max_workers(throttle, settings.limits.max_agents)
-                            .max(if throttle == Throttle::Stopped { 0 } else { 1 }),
-                    );
-                }
-                // A pause (with its reset time) is the most useful reason, so it is checked first.
-                let answer = match control.slot(&harness, running, max, now) {
+                let configured = settings.limits.max_agents;
+                let max = if worker {
+                    max_workers(throttle, configured)
+                } else {
+                    configured
+                };
+                // A pause (with its reset time) is the most useful reason, so it is checked first;
+                // then the usage throttle, named as such rather than as a slot limit of 0.
+                let answer = match control.slot(&harness, running, configured, now) {
                     SlotAnswer::Granted if worker && throttle == Throttle::Stopped => {
                         SlotAnswer::Refused {
                             reason: format!(
-                                "{harness} usage is above {}% of the estimated window; no new work until the reset",
+                                "{harness} usage is above {}% of the estimated window; no new {harness} worker until the reset (another harness may still have room)",
                                 settings.usage.stop_percent
                             ),
                         }
                     }
+                    SlotAnswer::Granted if running >= max => SlotAnswer::Refused {
+                        reason: format!(
+                            "{harness} usage is high, so workers are limited to {max} of the configured {configured} ({running} agents running); wait for an agent to finish"
+                        ),
+                    },
                     other => other,
                 };
                 self.audit("df-init", "slot", json!({"agent": agent, "harness": harness, "running": running, "answer": answer}));

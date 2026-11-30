@@ -197,6 +197,30 @@ fn team_start_limits_are_held_by_the_host() {
         "{}",
         String::from_utf8_lossy(&o.stderr)
     );
+    // Usage past the stop threshold: the refusal names the usage, not "slot limit (n of 0)".
+    df_hub::control::Control::default()
+        .save(&lab.paths.dir)
+        .unwrap();
+    df_hub::usage::UsageMeter::new(lab.paths.usage())
+        .record(&df_hub::usage::UsageRecord {
+            ts: chrono::Utc::now(),
+            harness: df_core::roles::HarnessId::ClaudeCode,
+            model: "sonnet".into(),
+            role: df_core::roles::Role::Coder,
+            agent: "coder-9".into(),
+            team: None,
+            project: None,
+            tokens: 10_000_000_000,
+            turns: 1,
+            duration_ms: 1,
+        })
+        .unwrap();
+    let o = lab.cmd(&["team", "start", "--role", "coder", "--brief", "x"]);
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(
+        !o.status.success() && err.contains("claude-code usage is above") && !err.contains("of 0"),
+        "{err}"
+    );
 }
 
 #[test]
