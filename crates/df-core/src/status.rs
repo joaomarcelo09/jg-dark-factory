@@ -75,6 +75,10 @@ pub struct AgentStatus {
     pub started_by: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cwd: Option<String>,
+    /// Sanitized findings the supervisor wants the user to see, for example agy orchestration
+    /// state created despite the lab profile (never agent output).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -162,5 +166,37 @@ mod tests {
         s.save(&p).unwrap();
         let back = LabStatus::load(&p).unwrap().unwrap();
         assert_eq!(back.last_turn_error, s.last_turn_error);
+    }
+
+    #[test]
+    fn agent_warnings_round_trip_and_empty_is_skipped() {
+        let mut a = AgentStatus {
+            name: "coder-1".into(),
+            role: Role::Coder,
+            team: None,
+            project: None,
+            harness: HarnessId::Agy,
+            model: "gemini-3.8-flash-low".into(),
+            effort: None,
+            pid: None,
+            state: AgentState::Idle,
+            session_id: None,
+            turn_started: None,
+            last_event: None,
+            restarts: 0,
+            started_by: None,
+            cwd: None,
+            warnings: vec!["brain/4d8920f7: knowledge entries (1)".into()],
+        };
+        let text = serde_json::to_string(&a).unwrap();
+        assert!(text.contains("warnings"), "{text}");
+        let back: AgentStatus = serde_json::from_str(&text).unwrap();
+        assert_eq!(back.warnings, a.warnings);
+        // A clean agent serializes without the field at all.
+        a.warnings.clear();
+        let text = serde_json::to_string(&a).unwrap();
+        assert!(!text.contains("warnings"), "{text}");
+        let back: AgentStatus = serde_json::from_str(&text).unwrap();
+        assert!(back.warnings.is_empty());
     }
 }

@@ -233,6 +233,12 @@ impl Hub {
                 self.audit(&agent, "turn_failed", json!({"exit_code": exit_code}));
                 HubReply::ok(json!(null))
             }
+            HubRequest::SupervisorNote { agent, detail } => {
+                // The sanitized finding goes to the owner-only log, never to status.json.
+                let _ = self.log().append(&format!("{agent}: {detail}"));
+                self.audit(&agent, "supervisor_note", json!({"detail": detail}));
+                HubReply::ok(json!(null))
+            }
             HubRequest::MailSend {
                 from,
                 to,

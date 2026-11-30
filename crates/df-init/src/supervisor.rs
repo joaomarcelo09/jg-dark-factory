@@ -256,6 +256,7 @@ impl Supervisor {
                     turn_started: None,
                     last_event: None,
                     result: None,
+                    warnings: Vec::new(),
                 };
                 st.table.agents.insert("orchestrator".into(), rec);
                 st.dirty = true;
@@ -445,6 +446,7 @@ impl Supervisor {
             turn_started: None,
             last_event: None,
             result: None,
+            warnings: Vec::new(),
         };
         {
             let mut st = self.lock();
@@ -787,6 +789,7 @@ impl Supervisor {
         let result = h.parse_oneshot(&stdout, &stderr, code);
         let _ = OwnerLog::new(self.paths.agent_dir(name).join("stderr.log")).append(&stderr);
         self.record_usage(&rec, &result, 1);
+        self.check_native_state(name, rec.harness);
         let stopped = self.lock().run.get(name).is_some_and(|r| r.expected_exit);
         if let Some(limit) = &result.usage_limit {
             let reply = hub(
@@ -937,6 +940,43 @@ impl Supervisor {
             duration_ms: r.duration_ms.unwrap_or(0),
         };
         let _ = hub(&self.paths, &HubRequest::Usage { record });
+    }
+
+    /// agy 1.5.18 cannot remove its subagent, schedule and knowledge tools (docs/spike.md):
+    /// after every agy turn, the agent home is scanned for the state those tools create. What is
+    /// found goes to the supervisor log (via the hub) and to the agent's status warnings; a clean
+    /// run creates none of it, so there is nothing to report.
+    fn check_native_state(self: &Arc<Self>, name: &str, harness: HarnessId) {
+        if harness != HarnessId::Agy {
+            return;
+        }
+        let findings = df_harness::agy::forbidden_state_created(&self.paths.homes().join(name));
+        let fresh: Vec<String> = {
+            let mut st = self.lock();
+            let Some(r) = st.table.agents.get_mut(name) else {
+                return;
+            };
+            let fresh = findings
+                .iter()
+                .filter(|f| !r.warnings.contains(f))
+                .cloned()
+                .collect();
+            r.warnings = findings;
+            st.dirty = true;
+            fresh
+        };
+        for w in fresh {
+            let line = format!("agy state the lab profile forbids: {w}");
+            self.note(&format!("{name}: {line}"));
+            let _ = hub(
+                &self.paths,
+                &HubRequest::SupervisorNote {
+                    agent: name.into(),
+                    detail: line,
+                },
+            );
+        }
+        self.publish();
     }
 
     fn apply_pause(&self, reply: &HubReply) {
@@ -1103,6 +1143,7 @@ impl Supervisor {
         };
         let Some(rec) = rec else { return };
         self.record_usage(&rec, &r, 1);
+        self.check_native_state(name, rec.harness);
         let Some(d) = delivery else { return };
         self.transcript(
             name,
