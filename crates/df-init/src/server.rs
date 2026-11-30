@@ -117,12 +117,14 @@ fn hub_call(sup: &Supervisor, req: HubRequest) -> InitReply {
 }
 
 fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
-    let out = Command::new("git")
-        .args(args)
-        .current_dir(dir)
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .output()
-        .map_err(|e| format!("cannot run git: {e}"))?;
+    // Tracked: the init is pid 1 and its orphan reaper would otherwise steal git's exit status.
+    let out = df_sandbox::exec::output_tracked(
+        Command::new("git")
+            .args(args)
+            .current_dir(dir)
+            .env("GIT_TERMINAL_PROMPT", "0"),
+    )
+    .map_err(|e| format!("cannot run git: {e}"))?;
     let text = format!(
         "{}{}",
         String::from_utf8_lossy(&out.stdout),
