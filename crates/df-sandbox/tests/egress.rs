@@ -33,6 +33,37 @@ fn egress_policy_holds_only_harnesses_in_use_and_registries() {
     assert_eq!(p.allowed.len(), 3 + 3 + 1, "{:?}", p.allowed);
 }
 
+#[test]
+fn the_generated_hosts_file_covers_the_allowed_hosts() {
+    let roles = RolesConfig::default(); // every role on claude-code
+    let regs = vec!["index.crates.io:443".to_string()];
+    let p = EgressPolicy::for_roles(&roles, &regs);
+    // A fake host resolver: one IP for api.anthropic.com, nothing for the rest.
+    let file = egress::hosts_file(&p, "lab-live", |host| {
+        (host == "api.anthropic.com")
+            .then(|| vec!["203.0.113.7".parse::<std::net::IpAddr>().unwrap()])
+            .unwrap_or_default()
+    });
+    assert!(file.contains("127.0.0.1 localhost"), "{file}");
+    assert!(file.contains("127.0.0.1 lab-live"), "{file}");
+    assert!(file.contains("203.0.113.7 api.anthropic.com"), "{file}");
+    // Every allowed host is in the file; unresolved ones stay as comments (the proxy still
+    // tunnels them by name), and nothing else resolves.
+    for target in &p.allowed {
+        let host = target.rsplit_once(':').unwrap().0;
+        assert!(file.contains(host), "{host} missing from the hosts file");
+    }
+    assert!(
+        file.contains("# index.crates.io did not resolve on the host"),
+        "{file}"
+    );
+    assert!(!file.contains("evil.example"), "{file}");
+    // No name server exists inside: a name outside /etc/hosts fails at once, never hangs.
+    let resolv = egress::resolv_conf();
+    assert!(resolv.contains("nameserver 127.0.0.1"), "{resolv}");
+    assert!(resolv.contains("timeout:1"), "{resolv}");
+}
+
 fn proxy(
     policy: EgressPolicy,
 ) -> (
