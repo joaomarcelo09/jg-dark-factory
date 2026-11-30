@@ -87,6 +87,72 @@ fn team_commands_run_inside_the_container() {
 }
 
 #[test]
+fn memory_scopes_hold_for_host_callers_acting_as_agents() {
+    let lab = Lab::new("memory_scopes");
+    lab.start();
+    // The user tells the Orchestrator something: it lands in the lab memory, unshared.
+    lab.ask("My repository is acme/widgets. Reply ok.", 30);
+    // Only the Orchestrator may share a lab entry with teams; acting as the Orchestrator works.
+    let o = lab.as_agent(
+        "orchestrator",
+        &[
+            "memory",
+            "add",
+            "--scope",
+            "lab",
+            "--shared",
+            "--source",
+            "user",
+            "--title",
+            "preference",
+            "The user wants small pull requests.",
+        ],
+    );
+    assert!(
+        o.status.success(),
+        "sharing as the orchestrator failed: {}{}",
+        String::from_utf8_lossy(&o.stdout),
+        String::from_utf8_lossy(&o.stderr)
+    );
+    // A Coordinator on its own project: the shared fact reaches it...
+    coordinator(&lab, "widgets");
+    let o = lab.as_agent(
+        "coordinator-widgets",
+        &["memory", "search", "small pull requests"],
+    );
+    let out = String::from_utf8_lossy(&o.stdout).to_string();
+    assert!(
+        o.status.success() && out.contains("small pull requests"),
+        "{out}"
+    );
+    // ...and the unshared lab fact never does.
+    let o = lab.as_agent("coordinator-widgets", &["memory", "search", "acme/widgets"]);
+    let out = String::from_utf8_lossy(&o.stdout).to_string();
+    assert!(
+        o.status.success() && !out.contains("acme/widgets"),
+        "an unshared lab fact reached the Coordinator: {out}"
+    );
+    // Workers have no memory access at all, whatever they claim from the host.
+    lab.ok(&[
+        "team",
+        "start",
+        "--role",
+        "coder",
+        "--brief",
+        "FAKE:sleep 1",
+    ]);
+    lab.wait_agent("coder-1", |s| !s.is_alive(), 20);
+    let o = lab.as_agent("coder-1", &["memory", "search", "small pull requests"]);
+    let err = String::from_utf8_lossy(&o.stderr).to_string();
+    assert!(
+        !o.status.success() && err.contains("no memory access"),
+        "a worker searched the memory: {}{}",
+        String::from_utf8_lossy(&o.stdout),
+        err
+    );
+}
+
+#[test]
 fn team_start_limits_are_held_by_the_host() {
     let lab = Lab::with("team_limits", |s| {
         let t = std::fs::read_to_string(s.lab_toml()).unwrap();

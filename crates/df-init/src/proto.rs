@@ -116,8 +116,10 @@ impl InitReply {
     }
 }
 
-/// Sends a request to the init socket. `agent` is the caller's claimed identity, honored only for
-/// processes outside any agent's process tree (the init checks peer credentials).
+/// Sends a request to the init socket. `agent` is the caller's claimed identity. The init checks
+/// the socket's peer credentials: a process inside an agent's process tree is that agent,
+/// whatever it claims; a host process (peer pid 0, invisible from inside the container) is
+/// trusted infrastructure and may act as an agent; anything else falls back to `host`.
 pub fn call(
     socket: &std::path::Path,
     req: &InitRequest,
