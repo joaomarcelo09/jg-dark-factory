@@ -323,46 +323,56 @@ pub fn handle(sup: &Arc<Supervisor>, caller: &str, req: InitRequest) -> InitRepl
             // A new task branch starts from the integration branch, never from whatever the
             // clone has checked out (the GitHub default branch, or nothing at all).
             let ib = sup.integration_branch();
+            let mut tried = Vec::new();
             let start = [format!("origin/{ib}"), ib.clone()]
                 .into_iter()
                 .find(|r| {
-                    git(
-                        &repo,
-                        &[
-                            "rev-parse",
-                            "--verify",
-                            "--quiet",
-                            &format!("{r}^{{commit}}"),
-                        ],
-                    )
-                    .is_ok()
+                    match git(&repo, &["rev-parse", "--verify", &format!("{r}^{{commit}}")]) {
+                        Ok(_) => true,
+                        Err(e) => {
+                            tried.push(e);
+                            false
+                        }
+                    }
                 })
                 .ok_or_else(|| {
                     let refs = git(&repo, &["for-each-ref", "--format=%(refname)"])
                         .unwrap_or_else(|e| e);
                     format!(
-                        "project {project} has no {ib} branch to start a task from; the clone has: {}",
-                        refs.split_whitespace().collect::<Vec<_>>().join(" ")
+                        "project {project} has no {ib} branch to start a task from; the clone has: {} ({})",
+                        refs.split_whitespace().collect::<Vec<_>>().join(" "),
+                        tried.join("; ")
                     )
                 })?;
-            git(
+            // An existing task branch is checked out again; a new one is created. One command
+            // either way, so its own error is the one reported.
+            let wt_path = wt.to_str().unwrap_or_default();
+            let branch_exists = git(
                 &repo,
                 &[
-                    "worktree",
-                    "add",
-                    "--no-track",
-                    "-b",
-                    &branch,
-                    wt.to_str().unwrap_or_default(),
-                    &start,
+                    "rev-parse",
+                    "--verify",
+                    "--quiet",
+                    &format!("refs/heads/{branch}"),
                 ],
             )
-            .or_else(|_| {
+            .is_ok();
+            if branch_exists {
+                git(&repo, &["worktree", "add", wt_path, &branch])?;
+            } else {
                 git(
                     &repo,
-                    &["worktree", "add", wt.to_str().unwrap_or_default(), &branch],
-                )
-            })?;
+                    &[
+                        "worktree",
+                        "add",
+                        "--no-track",
+                        "-b",
+                        &branch,
+                        wt_path,
+                        &start,
+                    ],
+                )?;
+            }
             Ok(
                 json!({"worktree": format!("/lab/projects/{project}/worktrees/{name}"), "branch": branch}),
             )
