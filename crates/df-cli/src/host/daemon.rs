@@ -66,6 +66,13 @@ fn build_config(
     ));
     binds.push(Bind::ro(companion("df-init"), "/opt/df/bin/df-init"));
     binds.extend(harness::container_binds(avail));
+    // The container's resolver: hosts resolved on the host when the proxy starts, bind-mounted
+    // over the host's read-only /etc (a mount on top of a read-only bind needs no write to it).
+    binds.push(Bind::ro(lab.run().join("etc-hosts"), "/etc/hosts"));
+    binds.push(Bind::ro(
+        lab.run().join("etc-resolv.conf"),
+        "/etc/resolv.conf",
+    ));
     let profile = state.root.join("profile");
     if profile.is_dir() {
         binds.push(Bind::ro(&profile, df_core::paths::inside::PROFILE));
@@ -198,6 +205,7 @@ fn run_inner(
         &roles,
         &settings.egress.registries,
     )));
+    write_resolver(lab, &policy.read().unwrap_or_else(|e| e.into_inner()));
     match egress::bind(&sock_dir.join("proxy.sock")) {
         Ok(l) => {
             let (p, h) = (policy.clone(), hub.clone());
@@ -329,8 +337,11 @@ fn spawn_monitors(
             let settings = hub.settings();
             // Roles may change while the lab runs: keep the egress allowlist in step.
             let roles = hub.roles();
-            *policy.write().unwrap_or_else(|e| e.into_inner()) =
-                EgressPolicy::for_roles(&roles, &settings.egress.registries);
+            let fresh = EgressPolicy::for_roles(&roles, &settings.egress.registries);
+            *policy.write().unwrap_or_else(|e| e.into_inner()) = fresh.clone();
+            // The container's /etc/hosts follows the allowlist (written in place, so the
+            // bind-mounted file shows the update at once).
+            write_resolver(&lab, &fresh);
             // Pause expiry shows in status at once.
             let mut control = Control::load(&lab.dir);
             if control.expire(Utc::now()) {
@@ -348,6 +359,25 @@ fn spawn_monitors(
             crate::host::project::maybe_daily_summary(&lab);
         }
     });
+}
+
+/// Resolves the lab's allowed hosts **on the host** and writes the container's resolver files,
+/// bound over the host's read-only `/etc`. Written in place, never by rename: the files are
+/// bind-mounted into the container, which pins the inode, so a rewrite while the lab runs is
+/// visible inside at once.
+pub fn write_resolver(lab: &LabPaths, policy: &EgressPolicy) {
+    let hosts = egress::hosts_file(policy, &format!("lab-{}", lab.name), resolve_host);
+    let _ = std::fs::write(lab.run().join("etc-hosts"), hosts);
+    let _ = std::fs::write(lab.run().join("etc-resolv.conf"), egress::resolv_conf());
+}
+
+/// The host's own resolver, used when the proxy starts.
+fn resolve_host(host: &str) -> Vec<std::net::IpAddr> {
+    use std::net::ToSocketAddrs;
+    (host, 0)
+        .to_socket_addrs()
+        .map(|addrs| addrs.map(|a| a.ip()).collect())
+        .unwrap_or_default()
 }
 
 /// Pauses the lab below the free-space minimum on the state disk; lifts the pause when it recovers.
