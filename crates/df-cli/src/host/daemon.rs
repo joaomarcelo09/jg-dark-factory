@@ -169,7 +169,7 @@ fn run_inner(
         memory_mib: settings.limits.memory_mib,
         pids_max: settings.limits.pids_max,
     };
-    let cgroup = match df_sandbox::cgroup::create(&lab.name, &limits) {
+    let cgroup = match df_sandbox::cgroup::create(&lab.cgroup_name(), &limits) {
         Ok(p) => Some(p),
         Err(e) if std::env::var_os("DF_ALLOW_NO_CGROUP").is_some() => {
             let _ = hub
