@@ -1,0 +1,6 @@
+Fetching available models...
+gemini-4-hydrogen-high	Gemini 4 Hydrogen (High)
+gemini-4-hydrogen-medium	Gemini 4 Hydrogen (Medium)
+gemini-3.8-flash-low	Gemini 3.8 Flash (Low)
+claude-sonnet-4-6	Claude Sonnet 4.6 (Thinking)
+gpt-oss-120b-medium	GPT-OSS 120B (Medium)

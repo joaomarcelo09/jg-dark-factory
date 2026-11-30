@@ -1,0 +1,20 @@
+{
+  "attribution": {
+    "commit": "",
+    "pr": ""
+  },
+  "autoCompactEnabled": true,
+  "autoMemoryEnabled": false,
+  "autoUpdates": false,
+  "cleanupPeriodDays": 36500,
+  "disableAllHooks": true,
+  "enableAllProjectMcpServers": false,
+  "env": {},
+  "feedbackSurveyRate": 0,
+  "includeCoAuthoredBy": false,
+  "permissions": {
+    "defaultMode": "bypassPermissions"
+  },
+  "skipDangerousModePermissionPrompt": true,
+  "spinnerTipsEnabled": false
+}

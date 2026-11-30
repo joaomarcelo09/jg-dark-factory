@@ -1,0 +1,23 @@
+[package]
+name = "df-harness"
+description = "One adapter per coding-agent CLI: Claude Code, OpenCode, Antigravity and Codex"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+df-core.workspace = true
+anyhow.workspace = true
+thiserror.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+toml.workspace = true
+regex.workspace = true
+chrono.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

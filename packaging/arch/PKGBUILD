@@ -1,0 +1,43 @@
+# Builds from the repository checkout this file lives in (no download).
+pkgname=dark-factory
+pkgver=0.1.0
+pkgrel=1
+pkgdesc="An autonomous software factory: AI coding agents turn specs into reviewed, tested, merged code"
+arch=('x86_64' 'aarch64')
+url="https://github.com/joaomarcelo09/jg-dark-factory"
+license=('MIT')
+depends=('git' 'gcc-libs' 'glibc' 'util-linux' 'libxkbcommon' 'wayland' 'libx11' 'fontconfig')
+makedepends=('cargo')
+optdepends=('github-cli: broker pushes, pull requests and merges'
+            'libnotify: desktop notifications for questions')
+options=('!lto' '!debug')
+
+_repo="$startdir/../.."
+
+build() {
+  cd "$_repo"
+  export CARGO_TARGET_DIR="$_repo/target"
+  cargo build --release --locked --workspace --bins
+}
+
+check() {
+  cd "$_repo"
+  ./target/release/dark-factory spec lint prd.md
+}
+
+package() {
+  cd "$_repo"
+  install -Dm755 target/release/dark-factory "$pkgdir/usr/bin/dark-factory"
+  install -Dm755 target/release/dark-factory-desktop "$pkgdir/usr/bin/dark-factory-desktop"
+  for b in df-init df-sandbox-setup df-fake-harness; do
+    install -Dm755 "target/release/$b" "$pkgdir/usr/lib/dark-factory/$b"
+  done
+  for u in dark-factory.service dark-factory-watchdog.service dark-factory-watchdog.timer; do
+    install -Dm644 "systemd/$u" "$pkgdir/usr/lib/systemd/user/$u"
+  done
+  install -Dm644 packaging/arch/dark-factory.desktop "$pkgdir/usr/share/applications/dark-factory.desktop"
+  install -Dm644 profile/lab-profile.toml "$pkgdir/usr/share/dark-factory/profile/lab-profile.toml"
+  cp -r skills "$pkgdir/usr/share/dark-factory/profile/skills"
+  install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+  install -Dm644 README.md "$pkgdir/usr/share/doc/$pkgname/README.md"
+}

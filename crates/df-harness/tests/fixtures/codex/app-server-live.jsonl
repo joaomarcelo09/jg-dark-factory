@@ -1,0 +1,7 @@
+{"id":1,"result":{"userAgent":"dark-factory/0.1.0"}}
+{"id":2,"result":{"thread":{"id":"01a22cbf-114e-7be1-afa7-89d7581748aa"},"model":"gpt-5.4-mini","modelProvider":"openai","cwd":"/lab/projects/toy/worktrees/main","approvalPolicy":"never","sandbox":{"type":"dangerFullAccess"},"approvalsReviewer":null,"instructionSources":[]}}
+{"method":"turn/started","params":{"threadId":"01a22cbf-114e-7be1-afa7-89d7581748aa","turn":{"id":"t1","items":[],"status":"inProgress"}}}
+{"id":0,"method":"item/commandExecution/requestApproval","params":{"threadId":"01a22cbf-114e-7be1-afa7-89d7581748aa","turnId":"t1","itemId":"i1"}}
+{"method":"item/agentMessage/delta","params":{"threadId":"01a22cbf-114e-7be1-afa7-89d7581748aa","turnId":"t1","itemId":"i2","delta":"pong"}}
+{"method":"thread/tokenUsage/updated","params":{"threadId":"01a22cbf-114e-7be1-afa7-89d7581748aa","turnId":"t1","tokenUsage":{"last":{"cachedInputTokens":9000,"inputTokens":11234,"outputTokens":5,"reasoningOutputTokens":0,"totalTokens":11239},"total":{"cachedInputTokens":9000,"inputTokens":11234,"outputTokens":5,"reasoningOutputTokens":0,"totalTokens":11239},"modelContextWindow":272000}}}
+{"method":"turn/completed","params":{"threadId":"01a22cbf-114e-7be1-afa7-89d7581748aa","turn":{"id":"t1","items":[],"status":"completed","durationMs":1800}}}

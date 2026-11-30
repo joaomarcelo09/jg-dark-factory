@@ -1,0 +1,27 @@
+[package]
+name = "df-init"
+description = "The lab's init (pid 1 of the container): starts, owns, reaps and restarts every agent"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+df-core.workspace = true
+df-harness.workspace = true
+df-sandbox.workspace = true
+df-memory.workspace = true
+df-hub.workspace = true
+anyhow.workspace = true
+thiserror.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+chrono.workspace = true
+uuid.workspace = true
+libc.workspace = true
+nix.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

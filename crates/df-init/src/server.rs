@@ -1,0 +1,378 @@
+//! The init socket: streaming exec plus the in-container team, project, memory, mail and broker
+//! commands. The caller's identity comes from the socket's peer credentials: the agent whose
+//! process tree the caller belongs to. A host process (peer pid 0 from inside the namespace) is
+//! the host; a process outside every agent tree (an exec from the host) may claim an identity.
+
+use std::io::{BufRead, BufReader, Write};
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::Path;
+use std::process::Command;
+use std::sync::Arc;
+use std::thread;
+
+use df_core::roles::Role;
+use df_hub::mail::Kind;
+use df_hub::proto::HubRequest;
+use df_memory::{Caller, Memory, NewEntry, Scope, Source};
+use serde_json::{Value, json};
+
+use crate::proto::{InitReply, InitRequest};
+use crate::supervisor::Supervisor;
+
+fn peer_pid(s: &UnixStream) -> i32 {
+    let mut cred: libc::ucred = unsafe { std::mem::zeroed() };
+    let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+    // SAFETY: getsockopt with a correctly sized ucred out pointer.
+    let r = unsafe {
+        libc::getsockopt(
+            std::os::fd::AsRawFd::as_raw_fd(s),
+            libc::SOL_SOCKET,
+            libc::SO_PEERCRED,
+            &mut cred as *mut _ as *mut libc::c_void,
+            &mut len,
+        )
+    };
+    if r == 0 { cred.pid } else { -1 }
+}
+
+pub fn serve(
+    sup: Arc<Supervisor>,
+    path: &Path,
+    shutdown: Arc<dyn Fn() + Send + Sync>,
+) -> std::io::Result<()> {
+    let _ = std::fs::remove_file(path);
+    let listener = UnixListener::bind(path)?;
+    for conn in listener.incoming() {
+        let Ok(conn) = conn else { continue };
+        let sup = sup.clone();
+        let shutdown = shutdown.clone();
+        thread::spawn(move || {
+            let pid = peer_pid(&conn);
+            let Ok(clone) = conn.try_clone() else { return };
+            let mut reader = BufReader::new(clone);
+            let mut line = String::new();
+            if reader.read_line(&mut line).is_err() {
+                return;
+            }
+            let Ok(v) = serde_json::from_str::<Value>(line.trim()) else {
+                return;
+            };
+            if v.get("op").and_then(Value::as_str) == Some("exec") {
+                if let Ok(df_sandbox::exec::Request::Exec(spec)) = serde_json::from_value(v) {
+                    let _ = df_sandbox::exec::serve(conn, reader, spec);
+                }
+                return;
+            }
+            let claimed = v
+                .get("as_agent")
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            let caller = match sup.caller_of_pid(pid) {
+                Some(agent) => agent,
+                None if pid == 0 => "host".to_string(),
+                None => claimed.unwrap_or_else(|| "host".into()),
+            };
+            let reply = match serde_json::from_value::<InitRequest>(v) {
+                Ok(InitRequest::Shutdown) => {
+                    let mut c = conn;
+                    let _ = writeln!(c, "{}", json!(InitReply::ok(json!("stopping"))));
+                    drop(c);
+                    sup.shutdown();
+                    shutdown();
+                    return;
+                }
+                Ok(req) => handle(&sup, &caller, req),
+                Err(e) => InitReply::err(format!("bad request: {e}")),
+            };
+            let mut c = conn;
+            let _ = writeln!(c, "{}", serde_json::to_string(&reply).unwrap_or_default());
+        });
+    }
+    Ok(())
+}
+
+fn memory_caller(sup: &Supervisor, caller: &str) -> Result<Caller, String> {
+    if caller == "host" {
+        return Ok(Caller::user());
+    }
+    let rec = sup
+        .record(caller)
+        .ok_or_else(|| format!("unknown agent {caller}"))?;
+    Ok(Caller {
+        agent: caller.into(),
+        role: rec.role,
+        project: rec.project,
+    })
+}
+
+fn hub_call(sup: &Supervisor, req: HubRequest) -> InitReply {
+    match df_hub::proto::call(&sup.paths.hub_socket, &req) {
+        Ok(r) if r.ok => InitReply::ok(r.data),
+        Ok(r) => InitReply::err(r.error.unwrap_or_default()),
+        Err(e) => InitReply::err(format!("the host is unreachable: {e}")),
+    }
+}
+
+fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
+    let out = Command::new("git")
+        .args(args)
+        .current_dir(dir)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .output()
+        .map_err(|e| format!("cannot run git: {e}"))?;
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    if out.status.success() {
+        Ok(text)
+    } else {
+        Err(format!("git {} failed: {}", args.join(" "), text.trim()))
+    }
+}
+
+pub fn handle(sup: &Arc<Supervisor>, caller: &str, req: InitRequest) -> InitReply {
+    let r: Result<Value, String> = (|| match req {
+        InitRequest::Ping => Ok(json!({"caller": caller})),
+        InitRequest::TeamStart(t) => sup.team_start(caller, t).map(|n| json!({"agent": n})),
+        InitRequest::TeamSend { agent, message } => sup
+            .send(caller, &agent, &message)
+            .map(|_| json!({"sent": agent})),
+        InitRequest::TeamStatus { agent } => sup.status(agent.as_deref()),
+        InitRequest::TeamLogs { agent, lines } => {
+            sup.logs(&agent, lines.unwrap_or(200)).map(Value::String)
+        }
+        InitRequest::TeamStop { agent } => sup
+            .team_stop(&agent, false)
+            .map(|_| json!({"stopped": agent})),
+        InitRequest::TeamRestart { agent } => sup
+            .team_restart(&agent)
+            .map(|_| json!({"restarted": agent})),
+        InitRequest::MemoryAdd {
+            scope,
+            source,
+            title,
+            body,
+            shared,
+            links,
+        } => {
+            let c = memory_caller(sup, caller)?;
+            let scope = match scope {
+                Some(s) => Scope::parse(&s).map_err(|e| e.to_string())?,
+                None => match (&c.role, &c.project) {
+                    (Role::Coordinator, Some(p)) => Scope::Project(p.clone()),
+                    _ => Scope::Lab,
+                },
+            };
+            let m = Memory::open(&sup.paths.memory_db()).map_err(|e| e.to_string())?;
+            let id = m
+                .add(
+                    &c,
+                    NewEntry {
+                        scope,
+                        shared,
+                        source: Source::parse(&source).map_err(|e| e.to_string())?,
+                        title,
+                        body,
+                        links,
+                    },
+                )
+                .map_err(|e| e.to_string())?;
+            Ok(json!({"id": id}))
+        }
+        InitRequest::MemorySearch { query, limit, all } => {
+            let c = memory_caller(sup, caller)?;
+            let m = Memory::open(&sup.paths.memory_db()).map_err(|e| e.to_string())?;
+            Ok(json!(
+                m.search(&c, &query, limit.unwrap_or(10), all)
+                    .map_err(|e| e.to_string())?
+            ))
+        }
+        InitRequest::MemoryGet { id } => {
+            let c = memory_caller(sup, caller)?;
+            let m = Memory::open(&sup.paths.memory_db()).map_err(|e| e.to_string())?;
+            Ok(json!(m.get(&c, id).map_err(|e| e.to_string())?))
+        }
+        InitRequest::MemorySupersede { old, new } => {
+            let c = memory_caller(sup, caller)?;
+            let m = Memory::open(&sup.paths.memory_db()).map_err(|e| e.to_string())?;
+            m.supersede(&c, old, new).map_err(|e| e.to_string())?;
+            Ok(json!({"superseded": old, "by": new}))
+        }
+        InitRequest::MemoryForget { id } => {
+            let c = memory_caller(sup, caller)?;
+            let m = Memory::open(&sup.paths.memory_db()).map_err(|e| e.to_string())?;
+            m.forget(&c, id).map_err(|e| e.to_string())?;
+            Ok(json!({"forgotten": id}))
+        }
+        InitRequest::ProjectClone { project } => {
+            if !df_core::paths::valid_name(&project) {
+                return Err(format!("invalid project name \"{project}\""));
+            }
+            let repo = sup.paths.lab.join("projects").join(&project).join("repo");
+            if repo.join(".git").exists() {
+                return Ok(
+                    json!({"repo": format!("/lab/projects/{project}/repo"), "existing": true}),
+                );
+            }
+            // The clone is made by the host broker (it holds the credentials) into the lab.
+            match hub_call(
+                sup,
+                HubRequest::Audit {
+                    actor: caller.into(),
+                    action: "project_clone_requested".into(),
+                    detail: json!({"project": project}),
+                },
+            ) {
+                r if r.ok => Err(format!(
+                    "project {project} has no clone yet; the host creates it when the project is queued (`dark-factory project add`)"
+                )),
+                r => Err(r.error.unwrap_or_default()),
+            }
+        }
+        InitRequest::ProjectWorktreeAdd {
+            project,
+            name,
+            branch,
+        } => {
+            for n in [&project, &name] {
+                if !df_core::paths::valid_name(n) {
+                    return Err(format!("invalid name \"{n}\""));
+                }
+            }
+            let base = sup.paths.lab.join("projects").join(&project);
+            let repo = base.join("repo");
+            if !repo.join(".git").exists() {
+                return Err(format!(
+                    "project {project} has no clone at /lab/projects/{project}/repo"
+                ));
+            }
+            let wt = base.join("worktrees").join(&name);
+            if wt.exists() {
+                return Ok(
+                    json!({"worktree": format!("/lab/projects/{project}/worktrees/{name}"), "existing": true}),
+                );
+            }
+            let branch = branch.unwrap_or_else(|| format!("df/{name}"));
+            git(
+                &repo,
+                &[
+                    "worktree",
+                    "add",
+                    "-b",
+                    &branch,
+                    wt.to_str().unwrap_or_default(),
+                ],
+            )
+            .or_else(|_| {
+                git(
+                    &repo,
+                    &["worktree", "add", wt.to_str().unwrap_or_default(), &branch],
+                )
+            })?;
+            Ok(
+                json!({"worktree": format!("/lab/projects/{project}/worktrees/{name}"), "branch": branch}),
+            )
+        }
+        InitRequest::ProjectWorktreeRemove { project, name } => {
+            for n in [&project, &name] {
+                if !df_core::paths::valid_name(n) {
+                    return Err(format!("invalid name \"{n}\""));
+                }
+            }
+            let base = sup.paths.lab.join("projects").join(&project);
+            let wt = base.join("worktrees").join(&name);
+            git(
+                &base.join("repo"),
+                &[
+                    "worktree",
+                    "remove",
+                    "--force",
+                    wt.to_str().unwrap_or_default(),
+                ],
+            )?;
+            let _ = std::fs::remove_dir_all(
+                sup.paths
+                    .lab
+                    .join("cache/target")
+                    .join(&project)
+                    .join(&name),
+            );
+            Ok(json!({"removed": format!("/lab/projects/{project}/worktrees/{name}")}))
+        }
+        InitRequest::MailSend { to, body, question } => {
+            let rec = sup.record(caller);
+            if to == "user" && rec.as_ref().is_some_and(|r| r.role != Role::Orchestrator) {
+                return Err(
+                    "only the Orchestrator talks to the user; send it to the orchestrator".into(),
+                );
+            }
+            let kind = if question { Kind::Question } else { Kind::Chat };
+            let r = hub_call(
+                sup,
+                HubRequest::MailSend {
+                    from: caller.into(),
+                    to,
+                    body,
+                    kind,
+                    reply_to: None,
+                },
+            );
+            if r.ok {
+                Ok(r.data)
+            } else {
+                Err(r.error.unwrap_or_default())
+            }
+        }
+        InitRequest::MailRead => {
+            let r = hub_call(
+                sup,
+                HubRequest::MailPending {
+                    mailbox: caller.into(),
+                },
+            );
+            if r.ok {
+                Ok(r.data)
+            } else {
+                Err(r.error.unwrap_or_default())
+            }
+        }
+        InitRequest::Broker { action } => {
+            let rec = sup.record(caller);
+            if rec.as_ref().is_some_and(|r| !r.role.is_leading()) {
+                return Err(format!(
+                    "{caller} is a worker; outward actions are the Coordinator's"
+                ));
+            }
+            let request =
+                serde_json::from_value(action).map_err(|e| format!("bad broker action: {e}"))?;
+            let r = hub_call(
+                sup,
+                HubRequest::Broker {
+                    request,
+                    agent: caller.into(),
+                },
+            );
+            if r.ok {
+                Ok(r.data)
+            } else {
+                Err(r.error.unwrap_or_default())
+            }
+        }
+        InitRequest::CiFail { project, pr, run } => {
+            let run = serde_json::from_value(run).map_err(|e| format!("bad CI run: {e}"))?;
+            let r = hub_call(sup, HubRequest::CiFail { project, pr, run });
+            if r.ok {
+                Ok(r.data)
+            } else {
+                Err(r.error.unwrap_or_default())
+            }
+        }
+        InitRequest::Shutdown => Ok(json!("stopping")),
+    })();
+    match r {
+        Ok(v) => InitReply::ok(v),
+        Err(e) => InitReply::err(e),
+    }
+}

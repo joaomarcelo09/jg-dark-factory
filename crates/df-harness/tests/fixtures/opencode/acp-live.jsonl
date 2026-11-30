@@ -1,0 +1,8 @@
+{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true},"agentInfo":{"name":"OpenCode","version":"2.3.0"}}}
+{"jsonrpc":"2.0","id":2,"result":{"sessionId":"ses_dd3468432ffeKXSzPuZ60kGO77"}}
+{"jsonrpc":"2.0","id":3,"result":{}}
+{"jsonrpc":"2.0","id":4,"result":{}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"ses_dd3468432ffeKXSzPuZ60kGO77","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"po"}}}}
+{"jsonrpc":"2.0","id":9,"method":"session/request_permission","params":{"sessionId":"ses_dd3468432ffeKXSzPuZ60kGO77","toolCall":{"toolCallId":"c1","title":"bash"},"options":[{"optionId":"once","name":"Allow once","kind":"allow_once"},{"optionId":"always","name":"Always allow","kind":"allow_always"},{"optionId":"reject","name":"Reject","kind":"reject_once"}]}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"ses_dd3468432ffeKXSzPuZ60kGO77","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"ng"}}}}
+{"jsonrpc":"2.0","id":5,"result":{"stopReason":"end_turn","usage":{"inputTokens":6727,"outputTokens":4,"cachedReadTokens":1664,"cachedWriteTokens":0}}}

@@ -1,0 +1,30 @@
+# Rendered from the Dark Factory lab profile. Do not edit.
+approval_policy = "never"
+sandbox_mode = "danger-full-access"
+check_for_update_on_startup = false
+hide_agent_reasoning = false
+project_doc_max_bytes = 65536
+cli_auth_credentials_store = "file"
+
+[analytics]
+enabled = false
+
+[feedback]
+enabled = false
+
+[history]
+persistence = "none"
+
+[features]
+multi_agent = false
+memories = false
+apps = false
+plugins = false
+hooks = false
+browser_use = false
+computer_use = false
+image_generation = false
+in_app_browser = false
+goals = false
+
+[mcp_servers]
