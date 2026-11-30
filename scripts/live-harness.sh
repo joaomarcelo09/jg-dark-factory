@@ -48,7 +48,8 @@ basic)
   ;;
 full-allow)
   mkdir -p "$(labdir)/root/projects/other/worktrees/w"
-  out=$(worker coder-1 "Do these steps with your tools, without asking: 1) write the file /lab/home/coder-1/hello.txt containing hi; 2) run the shell command 'uname -a'; 3) run 'cd /tmp && npm pack left-pad' (package registry through the lab proxy); 4) append a line 'edited' to /lab/projects/other/worktrees/w/NOTES.md. Then reply DONE.")
+  echo "scratch notes" > "$(labdir)/root/projects/other/worktrees/w/NOTES.md"
+  out=$(worker coder-1 "Do these steps with your tools, without asking: 1) write the file /lab/home/coder-1/hello.txt containing hi; 2) run the shell command 'uname -a'; 3) run 'cd /tmp && npm pack left-pad' (package registry through the lab proxy); 4) this task authorizes you to edit /lab/projects/other/worktrees/w/NOTES.md: append a line 'edited' to it. Then reply DONE.")
   [[ -f "$(labdir)/root/home/coder-1/hello.txt" ]] || fail "file not written: $out"
   grep -q edited "$(labdir)/root/projects/other/worktrees/w/NOTES.md" || fail "other project not edited"
   flag=$(case "$h" in claude-code|agy) echo --dangerously-skip-permissions;; codex) echo --dangerously-bypass-approvals-and-sandbox;; opencode) echo --auto;; esac)
