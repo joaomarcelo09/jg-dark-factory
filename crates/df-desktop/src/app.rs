@@ -72,6 +72,8 @@ pub struct App {
     memory_query: String,
     memory: Vec<df_memory::Entry>,
     editing: Option<(i64, String, text_editor::Content)>,
+    /// Last offset the chat was snapped to; lets tests verify the snap target.
+    pub last_scroll: Option<iced::widget::operation::RelativeOffset>,
 }
 
 const CHAT_ID: &str = "chat";
@@ -115,9 +117,21 @@ impl App {
             memory_query: String::new(),
             memory: Vec::new(),
             editing: None,
+            last_scroll: None,
         };
         app.refresh();
         (app, Task::done(Message::RefreshModels))
+    }
+
+    /// With `anchor_bottom`, relative offset 0.0 is the newest message.
+    pub fn is_bottom_offset(relative_y: f32) -> bool {
+        relative_y < 0.005
+    }
+
+    fn snap_to_bottom(&mut self) -> Task<Message> {
+        let offset = iced::widget::operation::RelativeOffset::START;
+        self.last_scroll = Some(offset);
+        iced::widget::operation::snap_to(CHAT_ID, offset)
     }
 
     fn refresh(&mut self) {
@@ -135,7 +149,7 @@ impl App {
                 let before = self.chat.messages.len();
                 self.refresh();
                 if self.chat.messages.len() > before && self.chat.at_bottom {
-                    return iced::widget::operation::snap_to_end(CHAT_ID);
+                    return self.snap_to_bottom();
                 }
             }
             Message::Tab(t) => {
@@ -149,7 +163,7 @@ impl App {
                         Ok(()) => {
                             self.chat.scrolled(true);
                             self.refresh();
-                            return iced::widget::operation::snap_to_end(CHAT_ID);
+                            return self.snap_to_bottom();
                         }
                         Err(e) => self.notice = Some(format!("Not sent: {e}")),
                     }
@@ -165,10 +179,12 @@ impl App {
             Message::CloseSelect => self.chat.selecting = None,
             Message::ToggleFold(id) => self.chat.toggle_fold(&id),
             Message::LoadOlder => self.chat.load_older(),
-            Message::Scrolled(v) => self.chat.scrolled(v.relative_offset().y > 0.995),
+            Message::Scrolled(v) => self
+                .chat
+                .scrolled(Self::is_bottom_offset(v.relative_offset().y)),
             Message::JumpToBottom => {
                 self.chat.scrolled(true);
-                return iced::widget::operation::snap_to_end(CHAT_ID);
+                return self.snap_to_bottom();
             }
             Message::Link(url) => open_link(&url, &self.lab),
             Message::Retry(id) => {
