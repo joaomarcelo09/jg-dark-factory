@@ -65,6 +65,10 @@ pub enum InitRequest {
         state: String,
         reason: Option<String>,
     },
+    /// Asks the host to register and clone a project from a GitHub link (Orchestrator).
+    ProjectRequest {
+        link: String,
+    },
     /// Updates `origin/<integration branch>` in the agents' clone from the broker's mirror.
     ProjectSync {
         project: String,
