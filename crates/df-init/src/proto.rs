@@ -58,6 +58,13 @@ pub enum InitRequest {
     ProjectClone {
         project: String,
     },
+    /// Sets a project's board state (Orchestrator, or the project's Coordinator). Delivered or
+    /// cancelled stops the project's Coordinator once its turn ends.
+    ProjectState {
+        project: String,
+        state: String,
+        reason: Option<String>,
+    },
     MailSend {
         to: String,
         body: String,

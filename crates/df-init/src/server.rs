@@ -234,6 +234,43 @@ pub fn handle(sup: &Arc<Supervisor>, caller: &str, req: InitRequest) -> InitRepl
                 r => Err(r.error.unwrap_or_default()),
             }
         }
+        InitRequest::ProjectState {
+            project,
+            state,
+            reason,
+        } => {
+            let st: df_core::model::ProjectState =
+                serde_json::from_value(serde_json::Value::String(state.clone()))
+                    .map_err(|_| format!("unknown state \"{state}\""))?;
+            let coordinator = format!("coordinator-{project}");
+            let rec = sup.record(caller);
+            let allowed = caller == "host"
+                || rec.as_ref().is_some_and(|r| {
+                    r.role == Role::Orchestrator
+                        || (r.role == Role::Coordinator && r.project.as_deref() == Some(&project))
+                });
+            if !allowed {
+                return Err(format!(
+                    "{caller} cannot change the state of project {project}; its Coordinator or the Orchestrator can"
+                ));
+            }
+            let r = hub_call(
+                sup,
+                HubRequest::ProjectState {
+                    actor: caller.into(),
+                    project: project.clone(),
+                    state: st,
+                    reason,
+                },
+            );
+            if !r.ok {
+                return Err(r.error.unwrap_or_default());
+            }
+            if st.is_terminal() {
+                sup.stop_when_idle(&coordinator);
+            }
+            Ok(r.data)
+        }
         InitRequest::ProjectWorktreeAdd {
             project,
             name,

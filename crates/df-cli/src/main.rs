@@ -202,6 +202,11 @@ pub enum ProjectInnerCmd {
     Clone {
         project: String,
     },
+    State {
+        project: String,
+        state: String,
+        reason: Option<String>,
+    },
 }
 
 pub enum MailInnerCmd {
@@ -460,6 +465,17 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
             }
             inner::project(ProjectInnerCmd::Clone { project })?;
         }
+        Cmd::Project(ProjectCmd::State {
+            name,
+            state: s,
+            reason,
+        }) if inside => {
+            inner::project(ProjectInnerCmd::State {
+                project: name,
+                state: s,
+                reason,
+            })?;
+        }
         _ if inside => return Err("this command runs on the host, not inside the lab".into()),
         Cmd::Lab(c) => return host::lab_cmd(&state, &cli.lab, c),
         Cmd::Models { harness, refresh } => {
@@ -602,7 +618,7 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
             let st: df_core::model::ProjectState =
                 serde_json::from_value(serde_json::Value::String(s.clone()))
                     .map_err(|_| format!("unknown state \"{s}\""))?;
-            host::project::set_state(&labp, &name, st, reason)?;
+            host::project::set_state(&labp, &name, st, reason, "user")?;
         }
         Cmd::Summary => println!("{}", host::project::post_summary(&labp)?),
         Cmd::Roles(RolesCmd::Show) => print!(

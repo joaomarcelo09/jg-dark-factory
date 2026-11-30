@@ -107,6 +107,7 @@ pub fn set_state(
     name: &str,
     state: ProjectState,
     reason: Option<String>,
+    actor: &str,
 ) -> Result<(), String> {
     let mut board = Board::load(&lab.board()).map_err(|e| e.to_string())?;
     let p = board
@@ -120,7 +121,7 @@ pub fn set_state(
     board.save(&lab.board()).map_err(|e| e.to_string())?;
     df_core::audit::AuditLog::new(lab.audit())
         .append(
-            "user",
+            actor,
             "project_state",
             serde_json::json!({"project": name, "state": state}),
         )

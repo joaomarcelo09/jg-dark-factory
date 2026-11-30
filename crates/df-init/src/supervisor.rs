@@ -1880,6 +1880,34 @@ impl Supervisor {
         Ok(())
     }
 
+    /// Stops a live agent once it is idle: used when its project is delivered or cancelled, from
+    /// inside the agent's own last turn. Gives up after an hour of work.
+    pub fn stop_when_idle(self: &Arc<Self>, name: &str) {
+        if !self.lock().table.agents.contains_key(name) {
+            return;
+        }
+        let sup = Arc::clone(self);
+        let name = name.to_string();
+        thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(3600);
+            // Let the turn that asked for it end first.
+            thread::sleep(Duration::from_millis(500));
+            loop {
+                let state = sup.lock().table.agents.get(&name).map(|a| a.state);
+                match state {
+                    Some(s) if !s.is_alive() => return,
+                    Some(AgentState::Idle) | None => break,
+                    _ if Instant::now() > deadline => return,
+                    _ => thread::sleep(Duration::from_millis(500)),
+                }
+            }
+            let _ = sup
+                .log
+                .append(&format!("{name}: project finished; stopping"));
+            let _ = sup.team_stop(&name, true);
+        });
+    }
+
     pub fn team_restart(self: &Arc<Self>, name: &str) -> Result<(), String> {
         let live = self
             .lock()

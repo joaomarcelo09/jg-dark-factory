@@ -350,6 +350,7 @@ pub fn run(state_dir: Option<PathBuf>, dry_run: bool, chaos: bool) -> Result<Pat
             "toy",
             df_core::model::ProjectState::Delivered,
             None,
+            "e2e",
         )?;
         // Kill switch: the lab stops and nothing may start.
         df_hub::proto::call(
