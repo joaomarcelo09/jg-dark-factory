@@ -57,7 +57,7 @@ pub fn lab_cmd(state: &StatePaths, lab: &str, c: LabCmd) -> Result<ExitCode, Str
                 }
             };
             df_sandbox::lab::destroy(&paths, &typed).map_err(|e| e.to_string())?;
-            if let Ok(cg) = df_sandbox::cgroup::lab_path(lab) {
+            if let Ok(cg) = df_sandbox::cgroup::lab_path(&paths.cgroup_name()) {
                 let _ = df_sandbox::cgroup::remove(&cg);
             }
             println!("lab {lab} destroyed");
