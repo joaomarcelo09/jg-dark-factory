@@ -1900,6 +1900,12 @@ impl Supervisor {
     /// Lab Stop: every live session finishes its current turn (up to a timeout), then every agent
     /// is stopped (closed stdin, SIGTERM, SIGKILL). Files are kept; live sessions that were running
     /// are marked to resume at the next start.
+    /// The branch task branches start from and pull requests target (`develop` by default).
+    pub fn integration_branch(&self) -> String {
+        self.refresh_settings();
+        self.lock().settings.broker.integration_branch.clone()
+    }
+
     pub fn shutdown(self: &Arc<Self>) {
         let (turn_timeout, grace) = {
             let mut st = self.lock();
