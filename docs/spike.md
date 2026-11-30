@@ -107,3 +107,25 @@ Specifically confirmed:
   now reports it).
 - The lab container's `/etc/hosts` holds every allowed host resolved on the host, and `npm pack`
   through the egress proxy works on both harnesses.
+
+## Keyword-search spike on real lab content (2026-11-30)
+
+The memory's primary retrieval jobs were run against the entries the live runs actually wrote
+(user facts, preferences, task results — twelve entries across the labs). SQLite FTS5 with BM25
+and the any-word fallback:
+
+| Query kind | Example | Result |
+|---|---|---|
+| exact name/id | `acme/widgets` | top hit |
+| keyword present | `repository` | top hit |
+| exact phrase | `small pull requests` | top hit |
+| partial keyword | `pull request` | hit via any-word fallback |
+| mixed paraphrase | `how does the user want code delivered` | hit via any-word fallback |
+| vocabulary-disjoint paraphrase | `compact PRs`, `preferred size of changes` | miss |
+
+Keyword search covers everything the prd asks of it (exact names, ids, paths, error messages)
+on real content. The misses are paraphrases that share no word with the stored entry — a real
+but, at today's content volume, small gap, and the important user facts also reach Coordinators
+through start-up briefs and handovers. **`sqlite-vec` stays off**; re-run this spike once the lab
+holds weeks of accumulated content, and turn it on (same file, merged rankings, embeddings on
+the CPU inside the container) only if the paraphrase misses grow with it.
