@@ -73,6 +73,9 @@ fn build_config(
         lab.run().join("etc-resolv.conf"),
         "/etc/resolv.conf",
     ));
+    let mirrors = lab.dir.join("broker");
+    let _ = std::fs::create_dir_all(&mirrors);
+    binds.push(Bind::ro(&mirrors, df_core::paths::inside::MIRRORS));
     let profile = state.root.join("profile");
     if profile.is_dir() {
         binds.push(Bind::ro(&profile, df_core::paths::inside::PROFILE));

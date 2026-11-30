@@ -1933,8 +1933,9 @@ impl Supervisor {
     }
 
     /// The branch task branches start from and pull requests target (`develop` by default).
+    /// From the settings last read: asking the hub here would deadlock when the hub itself is the
+    /// caller (it holds its lock while it waits for the init).
     pub fn integration_branch(&self) -> String {
-        self.refresh_settings();
         self.lock().settings.broker.integration_branch.clone()
     }
 

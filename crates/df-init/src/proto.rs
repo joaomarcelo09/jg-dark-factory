@@ -65,6 +65,10 @@ pub enum InitRequest {
         state: String,
         reason: Option<String>,
     },
+    /// Updates `origin/<integration branch>` in the agents' clone from the broker's mirror.
+    ProjectSync {
+        project: String,
+    },
     MailSend {
         to: String,
         body: String,
