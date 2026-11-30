@@ -39,6 +39,9 @@ pub mod inside {
     pub const HARNESS_BIN: &str = "/opt/df/harness";
     pub const DF_BIN: &str = "/opt/df/bin";
     pub const PROFILE: &str = "/opt/df/profile";
+    /// The broker's host-owned mirrors, read-only: the merged integration branch reaches the
+    /// agents' clones from here (the lab cannot fetch from GitHub).
+    pub const MIRRORS: &str = "/opt/df/mirrors";
     pub const PROXY_ADDR: &str = "127.0.0.1:3128";
 }
 

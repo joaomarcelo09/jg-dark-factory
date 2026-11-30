@@ -273,6 +273,29 @@ pub fn handle(sup: &Arc<Supervisor>, caller: &str, req: InitRequest) -> InitRepl
             }
             Ok(r.data)
         }
+        InitRequest::ProjectSync { project } => {
+            if !df_core::paths::valid_name(&project) {
+                return Err(format!("invalid project name \"{project}\""));
+            }
+            let repo = sup.paths.lab.join("projects").join(&project).join("repo");
+            if !repo.join(".git").exists() {
+                return Err(format!("project {project} has no clone"));
+            }
+            let ib = sup.integration_branch();
+            let mirror = format!("{}/{project}.git", df_core::paths::inside::MIRRORS);
+            git(
+                &repo,
+                &[
+                    "fetch",
+                    "--quiet",
+                    "--no-tags",
+                    &mirror,
+                    &format!("+refs/heads/{ib}:refs/remotes/origin/{ib}"),
+                ],
+            )?;
+            let head = git(&repo, &["rev-parse", &format!("origin/{ib}")])?;
+            Ok(json!({"branch": format!("origin/{ib}"), "commit": head.trim()}))
+        }
         InitRequest::ProjectWorktreeAdd {
             project,
             name,
@@ -300,41 +323,56 @@ pub fn handle(sup: &Arc<Supervisor>, caller: &str, req: InitRequest) -> InitRepl
             // A new task branch starts from the integration branch, never from whatever the
             // clone has checked out (the GitHub default branch, or nothing at all).
             let ib = sup.integration_branch();
+            let mut tried = Vec::new();
             let start = [format!("origin/{ib}"), ib.clone()]
                 .into_iter()
                 .find(|r| {
-                    git(
-                        &repo,
-                        &[
-                            "rev-parse",
-                            "--verify",
-                            "--quiet",
-                            &format!("{r}^{{commit}}"),
-                        ],
-                    )
-                    .is_ok()
+                    match git(&repo, &["rev-parse", "--verify", &format!("{r}^{{commit}}")]) {
+                        Ok(_) => true,
+                        Err(e) => {
+                            tried.push(e);
+                            false
+                        }
+                    }
                 })
                 .ok_or_else(|| {
-                    format!("project {project} has no {ib} branch to start a task from")
+                    let refs = git(&repo, &["for-each-ref", "--format=%(refname)"])
+                        .unwrap_or_else(|e| e);
+                    format!(
+                        "project {project} has no {ib} branch to start a task from; the clone has: {} ({})",
+                        refs.split_whitespace().collect::<Vec<_>>().join(" "),
+                        tried.join("; ")
+                    )
                 })?;
-            git(
+            // An existing task branch is checked out again; a new one is created. One command
+            // either way, so its own error is the one reported.
+            let wt_path = wt.to_str().unwrap_or_default();
+            let branch_exists = git(
                 &repo,
                 &[
-                    "worktree",
-                    "add",
-                    "--no-track",
-                    "-b",
-                    &branch,
-                    wt.to_str().unwrap_or_default(),
-                    &start,
+                    "rev-parse",
+                    "--verify",
+                    "--quiet",
+                    &format!("refs/heads/{branch}"),
                 ],
             )
-            .or_else(|_| {
+            .is_ok();
+            if branch_exists {
+                git(&repo, &["worktree", "add", wt_path, &branch])?;
+            } else {
                 git(
                     &repo,
-                    &["worktree", "add", wt.to_str().unwrap_or_default(), &branch],
-                )
-            })?;
+                    &[
+                        "worktree",
+                        "add",
+                        "--no-track",
+                        "-b",
+                        &branch,
+                        wt_path,
+                        &start,
+                    ],
+                )?;
+            }
             Ok(
                 json!({"worktree": format!("/lab/projects/{project}/worktrees/{name}"), "branch": branch}),
             )

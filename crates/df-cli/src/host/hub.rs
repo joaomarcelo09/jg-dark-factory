@@ -312,6 +312,9 @@ impl Hub {
                         {
                             self.cleanup_merged(project, branch.trim());
                         }
+                        if reply.output.contains("mirror-synced: yes") {
+                            self.sync_clone(project);
+                        }
                     }
                     HubReply::ok(json!(reply.output))
                 } else {
@@ -459,6 +462,25 @@ impl Hub {
             }
         }
         removed
+    }
+
+    /// Brings the merged integration branch into the agents' clone, through the init (the host
+    /// never runs git in the agents' repositories), so the next task starts from it.
+    pub fn sync_clone(&self, project: &str) {
+        let req = df_init::proto::InitRequest::ProjectSync {
+            project: project.into(),
+        };
+        let r = df_init::proto::call(&self.lab.init_socket(), &req, Some("host"));
+        let (ok, detail) = match r {
+            Ok(r) if r.ok => (true, r.data),
+            Ok(r) => (false, json!(r.error)),
+            Err(e) => (false, json!(e.to_string())),
+        };
+        self.audit(
+            "broker",
+            "clone_synced",
+            json!({"project": project, "ok": ok, "detail": detail}),
+        );
     }
 
     /// Serves the hub socket until the process ends.
