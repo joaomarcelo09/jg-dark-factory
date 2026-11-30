@@ -382,6 +382,18 @@ impl Hub {
                     Err(e) => HubReply::err(e),
                 }
             }
+            HubRequest::ProjectRequest { link, clone_from } => {
+                match super::project::handle_project_request(
+                    &self.lab,
+                    &link,
+                    clone_from.as_deref(),
+                ) {
+                    Ok(p) => {
+                        HubReply::ok(json!({"project": p.name, "repo": p.repo, "state": p.state}))
+                    }
+                    Err(e) => HubReply::err(e),
+                }
+            }
             HubRequest::Roles => HubReply::ok(serde_json::to_value(self.roles()).unwrap()),
             HubRequest::Settings => HubReply::ok(serde_json::to_value(self.settings()).unwrap()),
             HubRequest::Status => HubReply::ok(

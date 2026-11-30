@@ -273,6 +273,22 @@ pub fn handle(sup: &Arc<Supervisor>, caller: &str, req: InitRequest) -> InitRepl
             }
             Ok(r.data)
         }
+        InitRequest::ProjectRequest { link, clone_from } => {
+            let allowed = caller == "host"
+                || sup
+                    .record(caller)
+                    .is_some_and(|r| r.role == Role::Orchestrator);
+            if !allowed {
+                return Err(format!(
+                    "{caller} cannot request a project; only the Orchestrator can"
+                ));
+            }
+            let r = hub_call(sup, HubRequest::ProjectRequest { link, clone_from });
+            if !r.ok {
+                return Err(r.error.unwrap_or_default());
+            }
+            Ok(r.data)
+        }
         InitRequest::ProjectSync { project } => {
             if !df_core::paths::valid_name(&project) {
                 return Err(format!("invalid project name \"{project}\""));

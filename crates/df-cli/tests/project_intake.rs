@@ -1,0 +1,126 @@
+//! Project intake from chat: link parsing, the generated spec and the request channel.
+
+use std::path::Path;
+use std::process::Command;
+
+use df_cli::host::project::{
+    generate_registration_spec, handle_project_request, parse_repo_link, project_name_from_repo,
+};
+use df_core::model::Board;
+use df_core::paths::LabPaths;
+use df_hub::mail::Mail;
+
+fn git(dir: &Path, args: &[&str]) {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(["-c", "user.name=t", "-c", "user.email=t@localhost"])
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{args:?}: {out:?}");
+}
+
+fn fake_remote(root: &Path) -> String {
+    let dir = root.join("remote");
+    std::fs::create_dir_all(&dir).unwrap();
+    git(&dir, &["init", "--quiet"]);
+    std::fs::write(dir.join("README.md"), "hi\n").unwrap();
+    git(&dir, &["add", "."]);
+    git(&dir, &["commit", "--quiet", "-m", "init"]);
+    dir.to_string_lossy().into_owned()
+}
+
+fn lab(root: &Path) -> LabPaths {
+    let dir = root.join("lab");
+    std::fs::create_dir_all(&dir).unwrap();
+    LabPaths {
+        dir,
+        name: "t".into(),
+    }
+}
+
+#[test]
+fn repo_link_parsing() {
+    for l in [
+        "git@github.com:owner/repo.git",
+        "git@github.com:owner/repo",
+        "ssh://git@github.com/owner/repo.git",
+        "ssh://git@github.com/owner/repo",
+        "https://github.com/owner/repo.git",
+        "https://github.com/owner/repo",
+        "https://github.com/owner/repo/",
+        "http://github.com/owner/repo.git",
+        "http://github.com/owner/repo",
+    ] {
+        assert_eq!(parse_repo_link(l).as_deref(), Ok("owner/repo"), "{l}");
+    }
+    for l in [
+        "git@gitlab.com:owner/repo.git",
+        "https://bitbucket.org/owner/repo",
+        "https://evilgithub.com/owner/repo",
+        "https://github.com/../repo",
+        "https://github.com/owner/..",
+        "https://github.com/-owner/repo",
+        "https://github.com/owner/-repo",
+        "https://github.com/owner",
+        "https://github.com//repo",
+        "https://github.com/owner/repo/extra",
+        "https://github.com/ow ner/repo",
+        "git@github.com:owner/re po",
+        "",
+        "owner/repo",
+    ] {
+        assert!(parse_repo_link(l).is_err(), "{l}");
+    }
+    assert_eq!(
+        project_name_from_repo("Owner/My-Repo").as_deref(),
+        Ok("my-repo")
+    );
+    assert!(project_name_from_repo("owner/re.po").is_err());
+}
+
+#[test]
+fn generated_spec_lints() {
+    let spec = generate_registration_spec("demo", "owner/demo");
+    assert!(df_core::spec::lint(&spec).is_empty(), "{spec}");
+}
+
+#[test]
+fn project_request_from_orchestrator() {
+    let tmp = tempfile::tempdir().unwrap();
+    let remote = fake_remote(tmp.path());
+    let lab = lab(tmp.path());
+    let p = handle_project_request(&lab, "https://github.com/owner/demo", Some(&remote)).unwrap();
+    assert_eq!(p.name, "demo");
+    let board = Board::load(&lab.board()).unwrap();
+    assert!(board.get("demo").is_some());
+    assert!(lab.specs().join(format!("{}.md", p.spec_sha256)).exists());
+    assert!(lab.projects().join("demo/repo/.git").exists());
+    let mails = Mail::new(&lab.dir).read("orchestrator");
+    assert!(
+        mails
+            .iter()
+            .any(|m| m.body.contains("New project queued: **demo**"))
+    );
+}
+
+#[test]
+fn project_request_name_clash() {
+    let tmp = tempfile::tempdir().unwrap();
+    let remote = fake_remote(tmp.path());
+    let lab = lab(tmp.path());
+    let first =
+        handle_project_request(&lab, "git@github.com:owner/demo.git", Some(&remote)).unwrap();
+    let link = "https://github.com/other/demo";
+    let err = handle_project_request(&lab, link, Some(&remote)).unwrap_err();
+    assert!(err.contains("already on the board"), "{err}");
+    let board = Board::load(&lab.board()).unwrap();
+    assert_eq!(board.projects.len(), 1);
+    assert_eq!(board.get("demo").unwrap().repo, first.repo);
+    let mails = Mail::new(&lab.dir).read("orchestrator");
+    assert!(mails.iter().any(|m| {
+        m.body
+            .contains(&format!("Project intake failed for {link}"))
+    }));
+}

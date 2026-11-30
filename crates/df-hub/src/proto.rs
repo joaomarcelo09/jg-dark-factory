@@ -86,6 +86,11 @@ pub enum HubRequest {
         state: df_core::model::ProjectState,
         reason: Option<String>,
     },
+    /// Registers and clones a project from a repository link (the user's chat intake).
+    ProjectRequest {
+        link: String,
+        clone_from: Option<String>,
+    },
     Roles,
     Settings,
     Status,

@@ -102,6 +102,91 @@ pub fn add(
     Ok(project)
 }
 
+/// Normalizes a GitHub SSH or HTTPS link to `owner/repo`.
+pub fn parse_repo_link(link: &str) -> Result<String, String> {
+    let bad = || format!("not a GitHub repository link: \"{link}\"");
+    let l = link.trim();
+    let rest = [
+        "git@github.com:",
+        "ssh://git@github.com/",
+        "https://github.com/",
+        "http://github.com/",
+    ]
+    .iter()
+    .find_map(|p| l.strip_prefix(p))
+    .ok_or_else(bad)?;
+    let rest = rest.strip_suffix('/').unwrap_or(rest);
+    let rest = rest.strip_suffix(".git").unwrap_or(rest);
+    let (owner, repo) = rest.split_once('/').ok_or_else(bad)?;
+    let ok = |s: &str| {
+        !s.is_empty()
+            && !s.starts_with('-')
+            && !s.starts_with('.')
+            && !s.contains("..")
+            && s.chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+    };
+    if !ok(owner) || !ok(repo) {
+        return Err(bad());
+    }
+    Ok(format!("{owner}/{repo}"))
+}
+
+/// The default project name: the repository name, lowercased.
+pub fn project_name_from_repo(repo: &str) -> Result<String, String> {
+    let name = repo
+        .split('/')
+        .nth(1)
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    if !df_core::paths::valid_name(&name) {
+        return Err(format!(
+            "cannot use \"{name}\" as a project name: use lowercase letters, digits, - and _"
+        ));
+    }
+    Ok(name)
+}
+
+/// A minimal registration spec: it registers and clones the project and defines no tasks.
+pub fn generate_registration_spec(name: &str, repo: &str) -> String {
+    format!(
+        "# Register {name}\n\n## Goal\nRegister the repository {repo} as project {name} and make its clone available in the lab.\n\n## Scope\n- Register the project on the board.\n- Clone {repo} into the lab.\n\n## Out of scope\nAny implementation work. Real work needs a follow-up spec from the user.\n\n## Acceptance criteria\n- The clone is a git repository: `test -d .git`\n\n## Constraints\n- No tasks are defined by this spec.\n"
+    )
+}
+
+/// Handles a project request from chat: validates the link, generates the registration spec,
+/// registers and clones the project. A failure is mailed to the Orchestrator.
+pub fn handle_project_request(
+    lab: &LabPaths,
+    link: &str,
+    clone_from: Option<&str>,
+) -> Result<Project, String> {
+    let result = (|| {
+        let repo = parse_repo_link(link)?;
+        let name = project_name_from_repo(&repo)?;
+        let board = Board::load(&lab.board()).map_err(|e| e.to_string())?;
+        if board.get(&name).is_some() {
+            return Err(format!("project {name} is already on the board"));
+        }
+        let dir = lab.dir.join("intake");
+        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        let spec_path = dir.join(format!("{name}.md"));
+        std::fs::write(&spec_path, generate_registration_spec(&name, &repo))
+            .map_err(|e| e.to_string())?;
+        add(lab, &name, &repo, &spec_path, clone_from)
+    })();
+    if let Err(e) = &result {
+        let _ = Mail::new(&lab.dir).send(
+            "user",
+            "orchestrator",
+            &format!("Project intake failed for {link}: {e}"),
+            Kind::Chat,
+            None,
+        );
+    }
+    result
+}
+
 pub fn set_state(
     lab: &LabPaths,
     name: &str,
