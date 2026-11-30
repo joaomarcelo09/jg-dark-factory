@@ -211,9 +211,16 @@ impl Harness for OpenCode {
         stage_credential_db(user_home, stage)
     }
     fn egress_hosts(&self) -> Vec<String> {
-        ["opencode.ai:443", "api.opencode.ai:443", "models.dev:443"]
-            .map(String::from)
-            .to_vec()
+        // `models.opencode.ai` serves the model catalog since OpenCode 2.3; without it a
+        // provider model such as `opencode-go/glm-5.3` is unknown and the run hangs silently.
+        [
+            "opencode.ai:443",
+            "api.opencode.ai:443",
+            "models.opencode.ai:443",
+            "models.dev:443",
+        ]
+        .map(String::from)
+        .to_vec()
     }
     fn check_login(&self, home: &Path) -> Result<(), String> {
         // OpenCode 2.3.0 keeps the login in `opencode.db`: an account row plus an active
