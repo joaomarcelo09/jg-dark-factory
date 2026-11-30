@@ -467,6 +467,7 @@ impl Supervisor {
             return Err(e);
         }
         self.publish();
+        self.report_override(caller, &name, role);
         Ok(name)
     }
 
@@ -1903,15 +1904,64 @@ impl Supervisor {
         r
     }
 
-    /// Lab Stop: every live session finishes its current turn (up to a timeout), then every agent
-    /// is stopped (closed stdin, SIGTERM, SIGKILL). Files are kept; live sessions that were running
-    /// are marked to resume at the next start.
     /// The branch task branches start from and pull requests target (`develop` by default).
     pub fn integration_branch(&self) -> String {
         self.refresh_settings();
         self.lock().settings.broker.integration_branch.clone()
     }
 
+    /// Tells the user when an agent starts on another harness or model than its role's setting:
+    /// the user's role settings are never replaced silently.
+    fn report_override(&self, caller: &str, name: &str, role: Role) {
+        if caller == "host" {
+            return;
+        }
+        let (configured, actual) = {
+            let st = self.lock();
+            let s = st.roles.get(role);
+            let Some(rec) = st.table.agents.get(name) else {
+                return;
+            };
+            (
+                (s.harness, s.model.clone()),
+                (rec.harness, rec.model.clone()),
+            )
+        };
+        if configured == actual {
+            return;
+        }
+        let body = format!(
+            "{caller} started {name} on {} {} instead of the {role} setting {} {}. Change it in Settings if this should be the default, or tell {caller} to keep to the setting.",
+            actual.0, actual.1, configured.0, configured.1
+        );
+        let _ = hub(
+            &self.paths,
+            &HubRequest::Audit {
+                actor: caller.into(),
+                action: "role_override".into(),
+                detail: serde_json::json!({
+                    "agent": name,
+                    "role": role.to_string(),
+                    "configured": format!("{} {}", configured.0, configured.1),
+                    "actual": format!("{} {}", actual.0, actual.1),
+                }),
+            },
+        );
+        let _ = hub(
+            &self.paths,
+            &HubRequest::MailSend {
+                from: caller.into(),
+                to: "user".into(),
+                body,
+                kind: Kind::Report,
+                reply_to: None,
+            },
+        );
+    }
+
+    /// Lab Stop: every live session finishes its current turn (up to a timeout), then every agent
+    /// is stopped (closed stdin, SIGTERM, SIGKILL). Files are kept; live sessions that were running
+    /// are marked to resume at the next start.
     pub fn shutdown(self: &Arc<Self>) {
         let (turn_timeout, grace) = {
             let mut st = self.lock();

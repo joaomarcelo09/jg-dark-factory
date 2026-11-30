@@ -55,6 +55,18 @@ fn team_commands_run_inside_the_container() {
         argv.windows(2).any(|w| w == ["--model", "haiku"])
             && argv.windows(2).any(|w| w == ["--effort", "low"])
     );
+    // A model other than the role's setting is reported to the user, never silent.
+    let report = df_hub::mail::Mail::new(&lab.paths.dir)
+        .read("user")
+        .into_iter()
+        .find(|m| m.body.contains("instead of the coder setting"))
+        .expect("override reported to the user");
+    assert!(
+        report.body.contains("coder-1") && report.body.contains("haiku"),
+        "{}",
+        report.body
+    );
+    assert!(audit_actions(&lab).iter().any(|a| a == "role_override"));
     // A message to the running worker becomes a fresh follow-up job when it finishes.
     let (_, err, code) = lab.inside(c, "dark-factory team send coder-1 also add tests");
     assert_eq!(code, Some(0), "{err}");
@@ -75,9 +87,12 @@ fn team_commands_run_inside_the_container() {
     assert_eq!(code, Some(0), "{err}");
     let (out, _, _) = lab.inside(c, "dark-factory team status tester-1");
     assert!(out.contains("stopped"), "{out}");
-    // No host action besides the slot checks.
+    // No host action besides the slot checks and the override report.
     let actions: Vec<String> = audit_actions(&lab)[before..].to_vec();
-    assert!(actions.iter().all(|a| a == "slot"), "{actions:?}");
+    assert!(
+        actions.iter().all(|a| a == "slot" || a == "role_override"),
+        "{actions:?}"
+    );
     // The worker's result reached its Coordinator.
     lab.wait_for("the result in the coordinator's transcript", 20, || {
         std::fs::read_to_string(lab.paths.home(c).join(".df/transcript.log"))
