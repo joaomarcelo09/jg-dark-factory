@@ -379,17 +379,20 @@ pub fn base_env(launch: &Launch) -> BTreeMap<String, String> {
     set("NO_PROXY", "localhost,127.0.0.1".into());
     set("no_proxy", "localhost,127.0.0.1".into());
     set("CARGO_HOME", "/lab/cache/cargo".into());
-    // Build output is shared per worktree, so it can be removed with the worktree once merged.
-    let target = match launch.cwd.strip_prefix("/lab/projects").ok().map(|p| {
-        p.components()
-            .map(|c| c.as_os_str().to_string_lossy().into_owned())
-            .collect::<Vec<_>>()
-    }) {
-        Some(parts) if parts.len() >= 3 && parts[1] == "worktrees" => {
-            format!("/lab/cache/target/{}/{}", parts[0], parts[2])
-        }
-        Some(parts) if !parts.is_empty() => format!("/lab/cache/target/{}/main", parts[0]),
-        _ => format!("/lab/cache/target/{}", launch.agent),
+    // One build cache per project, shared by its worktrees: dependencies compile once per
+    // project instead of once per task (a cold iced build takes minutes). Cargo's lock on the
+    // directory serializes builds that run at the same time.
+    let target = match launch
+        .cwd
+        .strip_prefix("/lab/projects")
+        .ok()
+        .and_then(|p| p.components().next())
+    {
+        Some(project) => format!(
+            "/lab/cache/target/{}",
+            project.as_os_str().to_string_lossy()
+        ),
+        None => format!("/lab/cache/target/{}", launch.agent),
     };
     set("CARGO_TARGET_DIR", target);
     set("npm_config_cache", "/lab/cache/npm".into());

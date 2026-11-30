@@ -1046,3 +1046,30 @@ fn resolve_binary_not_found_names_where_it_looked() {
         "{msg}"
     );
 }
+
+#[test]
+fn one_build_cache_per_project() {
+    let target = |cwd: &str, agent: &str| {
+        let mut l = launch(Role::Coder, HarnessId::ClaudeCode, "m");
+        l.cwd = PathBuf::from(cwd);
+        l.agent = agent.into();
+        df_harness::base_env(&l)["CARGO_TARGET_DIR"].clone()
+    };
+    // Every worktree of a project, and its root, build into the same cache.
+    assert_eq!(
+        target("/lab/projects/toy/worktrees/feat", "coder-1"),
+        "/lab/cache/target/toy"
+    );
+    assert_eq!(
+        target("/lab/projects/toy/worktrees/next", "coder-2"),
+        "/lab/cache/target/toy"
+    );
+    assert_eq!(
+        target("/lab/projects/toy", "coordinator-toy"),
+        "/lab/cache/target/toy"
+    );
+    assert_eq!(
+        target("/lab", "orchestrator"),
+        "/lab/cache/target/orchestrator"
+    );
+}
