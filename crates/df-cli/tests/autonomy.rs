@@ -119,6 +119,7 @@ fn daily_summary_is_posted_with_usage_per_harness() {
             name: name.into(),
             repo: format!("acme/{name}"),
             spec_sha256: "x".into(),
+            specs: Vec::new(),
             state,
             blocked_reason: reason.map(str::to_string),
             coordinator: None,

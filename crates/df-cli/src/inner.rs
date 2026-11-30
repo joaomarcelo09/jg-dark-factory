@@ -135,6 +135,7 @@ pub fn project(cmd: crate::ProjectInnerCmd) -> Result<(), String> {
             call(InitRequest::ProjectWorktreeRemove { project, name })?
         }
         Clone { project } => call(InitRequest::ProjectClone { project })?,
+        AddVersion { project, spec } => call(InitRequest::SpecRequest { project, spec })?,
         Request { link } => call(InitRequest::ProjectRequest { link })?,
         State {
             project,

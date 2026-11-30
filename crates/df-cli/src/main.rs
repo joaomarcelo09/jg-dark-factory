@@ -125,6 +125,15 @@ enum ProjectCmd {
     Request {
         link: String,
     },
+    /// Add a spec version to a project from a file under the lab's specs directory.
+    AddVersion {
+        project: String,
+        spec: PathBuf,
+    },
+    /// List a project's spec versions, oldest first.
+    Versions {
+        project: String,
+    },
     /// Set a project's state (queued, in_progress, blocked, delivered, cancelled).
     State {
         name: String,
@@ -261,6 +270,15 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
             }
             inner::project(ProjectInnerCmd::Request { link })?;
         }
+        Cmd::Project(ProjectCmd::AddVersion { project, spec }) => {
+            if !inside {
+                host_init_socket(&state, &cli.lab);
+            }
+            inner::project(ProjectInnerCmd::AddVersion {
+                project,
+                spec: spec.to_string_lossy().into_owned(),
+            })?;
+        }
         Cmd::Project(ProjectCmd::State {
             name,
             state: s,
@@ -391,19 +409,16 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
             );
         }
         Cmd::Project(ProjectCmd::List) => {
-            for p in df_core::model::Board::load(&labp.board())
-                .map_err(|e| e.to_string())?
-                .projects
-            {
-                println!(
-                    "{:<20} {:<30} {:?}{}",
-                    p.name,
-                    p.repo,
-                    p.state,
-                    p.blocked_reason
-                        .map(|r| format!(" — {r}"))
-                        .unwrap_or_default()
-                );
+            let board = df_core::model::Board::load(&labp.board()).map_err(|e| e.to_string())?;
+            print!("{}", host::project::format_project_list(&board));
+        }
+        Cmd::Project(ProjectCmd::Versions { project }) => {
+            let board = df_core::model::Board::load(&labp.board()).map_err(|e| e.to_string())?;
+            let p = board
+                .get(&project)
+                .ok_or_else(|| format!("no project {project}"))?;
+            for v in &p.specs {
+                println!("v{:<3} {}  {}", v.version, v.sha256, v.created);
             }
         }
         Cmd::Project(ProjectCmd::State {

@@ -415,13 +415,15 @@ impl App {
         for p in self.lab.board().projects {
             let reason = p
                 .blocked_reason
+                .as_ref()
                 .map(|r| format!(" — {r}"))
                 .unwrap_or_default();
             c = c.push(
                 container(text(format!(
-                    "{}  ({})  {:?}{reason}  merged PRs: {}",
+                    "{}  ({})  v{}  {:?}{reason}  merged PRs: {}",
                     p.name,
                     p.repo,
+                    p.current_spec_version(),
                     p.state,
                     p.merged_prs.len()
                 )))

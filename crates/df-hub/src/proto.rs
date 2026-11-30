@@ -86,6 +86,12 @@ pub enum HubRequest {
         state: df_core::model::ProjectState,
         reason: Option<String>,
     },
+    /// Asks the host to add a spec version to a project from a file under `/lab/specs`
+    /// (Orchestrator).
+    SpecRequest {
+        project: String,
+        spec: String,
+    },
     /// Registers and clones a project from a repository link (the user's chat intake).
     ProjectRequest {
         link: String,
