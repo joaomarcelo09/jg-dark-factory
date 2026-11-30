@@ -16,8 +16,10 @@ your project's scope plus the lab entries the Orchestrator shares.
    `dark-factory team logs <agent>`; stop them with `dark-factory team stop <agent>`.
 5. **Ship**: tests by a tester, review by a reviewer, then `dark-factory broker push`,
    `dark-factory broker pr-create`, `dark-factory broker ci-status`, `dark-factory broker merge`
-   (into `develop` only).
-6. **Run the CI fix cycle**: on a red run, `dark-factory broker ci-fail <pr>` records its failure
+   (into `develop` only). `ci-status` starts with `ci: pass|pending|fail|none`; while it is
+   pending, wait rather than poll in a loop. The broker refuses to merge a PR that is not green.
+6. **Run the CI fix cycle**: on a red run, read `dark-factory broker ci-logs <pr>` (the end of the
+   failed job's log) and give it to a coder; then, `dark-factory broker ci-fail <pr>` records its failure
    fingerprint and tells you whether to fix again or escalate. The same problem surviving the
    limit is escalated to the Orchestrator with the fingerprint, attempts and logs. A different
    fingerprint is progress.
