@@ -234,6 +234,29 @@ pub fn handle(sup: &Arc<Supervisor>, caller: &str, req: InitRequest) -> InitRepl
                 r => Err(r.error.unwrap_or_default()),
             }
         }
+        InitRequest::ProjectSync { project } => {
+            if !df_core::paths::valid_name(&project) {
+                return Err(format!("invalid project name \"{project}\""));
+            }
+            let repo = sup.paths.lab.join("projects").join(&project).join("repo");
+            if !repo.join(".git").exists() {
+                return Err(format!("project {project} has no clone"));
+            }
+            let ib = sup.integration_branch();
+            let mirror = format!("{}/{project}.git", df_core::paths::inside::MIRRORS);
+            git(
+                &repo,
+                &[
+                    "fetch",
+                    "--quiet",
+                    "--no-tags",
+                    &mirror,
+                    &format!("+refs/heads/{ib}:refs/remotes/origin/{ib}"),
+                ],
+            )?;
+            let head = git(&repo, &["rev-parse", &format!("origin/{ib}")])?;
+            Ok(json!({"branch": format!("origin/{ib}"), "commit": head.trim()}))
+        }
         InitRequest::ProjectWorktreeAdd {
             project,
             name,
@@ -276,7 +299,12 @@ pub fn handle(sup: &Arc<Supervisor>, caller: &str, req: InitRequest) -> InitRepl
                     .is_ok()
                 })
                 .ok_or_else(|| {
-                    format!("project {project} has no {ib} branch to start a task from")
+                    let refs = git(&repo, &["for-each-ref", "--format=%(refname)"])
+                        .unwrap_or_else(|e| e);
+                    format!(
+                        "project {project} has no {ib} branch to start a task from; the clone has: {}",
+                        refs.split_whitespace().collect::<Vec<_>>().join(" ")
+                    )
                 })?;
             git(
                 &repo,

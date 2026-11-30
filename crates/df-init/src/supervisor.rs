@@ -1901,8 +1901,9 @@ impl Supervisor {
     /// is stopped (closed stdin, SIGTERM, SIGKILL). Files are kept; live sessions that were running
     /// are marked to resume at the next start.
     /// The branch task branches start from and pull requests target (`develop` by default).
+    /// From the settings last read: asking the hub here would deadlock when the hub itself is the
+    /// caller (it holds its lock while it waits for the init).
     pub fn integration_branch(&self) -> String {
-        self.refresh_settings();
         self.lock().settings.broker.integration_branch.clone()
     }
 

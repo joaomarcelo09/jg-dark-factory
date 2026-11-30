@@ -295,7 +295,31 @@ impl Broker<'_> {
                     "--squash",
                     "--delete-branch",
                 ])?;
-                Ok(format!("{out}\nmerged-branch: {}", head.trim()))
+                // The merged integration branch, into the host mirror the lab reads from.
+                let mirror = self.mirror(req.project())?;
+                let ib = &self.integration_branch;
+                let mut fetch = s(&[
+                    "-c",
+                    "core.hooksPath=/dev/null",
+                    "-c",
+                    "credential.helper=",
+                    "-c",
+                    "credential.helper=!gh auth git-credential",
+                    "-C",
+                ]);
+                fetch.extend(s(&[
+                    &mirror.display().to_string(),
+                    "fetch",
+                    "--quiet",
+                    "--no-tags",
+                    &format!("https://github.com/{slug}.git"),
+                    &format!("+refs/heads/{ib}:refs/heads/{ib}"),
+                ]));
+                let synced = match self.runner.run(&self.mirrors_dir, "git", &fetch) {
+                    Ok(_) => "mirror-synced: yes".to_string(),
+                    Err(e) => format!("mirror-synced: no ({e})"),
+                };
+                Ok(format!("{out}\nmerged-branch: {}\n{synced}", head.trim()))
             }
             BrokerRequest::CiStatus { pr, .. } => gh(&["pr", "checks", &pr.to_string()]),
             BrokerRequest::CiLogs { pr, .. } => {
