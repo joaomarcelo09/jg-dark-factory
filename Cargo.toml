@@ -1,0 +1,45 @@
+[workspace]
+resolver = "3"
+members = ["crates/df-core", "crates/df-harness", "crates/df-sandbox", "crates/df-memory", "crates/df-hub", "crates/df-init", "crates/df-cli", "crates/df-desktop"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+repository = "https://github.com/joaomarcelo09/jg-dark-factory"
+rust-version = "1.90"
+
+[workspace.dependencies]
+df-core = { path = "crates/df-core" }
+df-harness = { path = "crates/df-harness" }
+df-sandbox = { path = "crates/df-sandbox" }
+df-memory = { path = "crates/df-memory" }
+df-hub = { path = "crates/df-hub" }
+df-init = { path = "crates/df-init" }
+anyhow = "1"
+thiserror = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "0.8"
+sha2 = "0.10"
+hex = "0.4"
+regex = "1"
+chrono = { version = "0.4", default-features = false, features = ["clock", "serde", "std"] }
+libc = "0.2"
+nix = { version = "0.31", features = ["sched", "mount", "process", "signal", "user", "fs", "socket", "hostname", "resource", "poll", "dir"] }
+rusqlite = { version = "0.40", features = ["bundled"] }
+clap = { version = "4", features = ["derive"] }
+uuid = { version = "1", features = ["v4"] }
+tempfile = "3"
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[workspace.lints.clippy]
+dbg_macro = "warn"
+
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false

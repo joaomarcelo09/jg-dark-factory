@@ -1,0 +1,17 @@
+[user]
+	name = Dark Factory
+	email = dark-factory@localhost
+[init]
+	defaultBranch = main
+[credential]
+	helper =
+[push]
+	default = nothing
+[url "df-broker://"]
+	pushInsteadOf = https://
+	pushInsteadOf = git@
+	pushInsteadOf = ssh://
+[safe]
+	directory = *
+[df]
+	agent = coder-1

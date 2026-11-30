@@ -1,0 +1,1 @@
+{"type": "result", "subtype": "success", "is_error": false, "duration_ms": 1039, "num_turns": 1, "result": "pong", "session_id": "749ef9b3-9b72-4b05-9a3d-6f9bc4d62b30", "usage": {"input_tokens": 2, "cache_creation_input_tokens": 3359, "cache_read_input_tokens": 649, "output_tokens": 4}, "stop_reason": "end_turn"}

@@ -1,0 +1,44 @@
+[package]
+name = "df-cli"
+description = "The dark-factory command line, host service and container binaries"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "dark-factory"
+path = "src/main.rs"
+
+[[bin]]
+name = "df-init"
+path = "src/bin/df-init.rs"
+
+[[bin]]
+name = "df-sandbox-setup"
+path = "src/bin/df-sandbox-setup.rs"
+
+[[bin]]
+name = "df-fake-harness"
+path = "src/bin/df-fake-harness.rs"
+
+[dependencies]
+df-core.workspace = true
+df-harness.workspace = true
+df-sandbox.workspace = true
+df-memory.workspace = true
+df-hub.workspace = true
+df-init.workspace = true
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+toml.workspace = true
+chrono.workspace = true
+clap.workspace = true
+uuid.workspace = true
+libc.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

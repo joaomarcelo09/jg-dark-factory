@@ -1,0 +1,1942 @@
+//! The supervisor: starts, owns, reaps and restarts every agent process in the lab.
+//!
+//! Live sessions (Orchestrator, Coordinators) are one process each, driven through the harness
+//! adapter's [`LiveProtocol`]. `df-init` delivers every message itself, one at a time, and
+//! acknowledges it once the turn that handled it has ended. Workers are one-shot processes; their
+//! result is mailed to the agent that started them.
+
+use std::collections::{BTreeMap, VecDeque};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::{ChildStdin, Command, Stdio};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use chrono::{DateTime, Utc};
+use df_core::fsutil::OwnerLog;
+use df_core::roles::{HarnessId, Role, RolesConfig};
+use df_core::settings::LabSettings;
+use df_core::status::AgentState;
+use df_harness::{LabProfile, Launch, LiveEvent, LiveProtocol, SessionStart, TurnResult, adapter};
+use df_hub::mail::Kind;
+use df_hub::proto::{HubReply, HubRequest};
+use df_memory::{Caller, Memory, NewEntry, Scope, Source};
+use serde_json::json;
+
+use crate::table::{AgentRecord, AgentTable};
+
+/// Where things are inside the container. Overridable for tests.
+#[derive(Debug, Clone)]
+pub struct InitPaths {
+    pub lab: PathBuf,
+    pub hub_socket: PathBuf,
+    pub harness_dir: PathBuf,
+    pub login_dir: PathBuf,
+    pub profile_dir: PathBuf,
+}
+
+impl Default for InitPaths {
+    fn default() -> Self {
+        InitPaths {
+            lab: "/lab".into(),
+            hub_socket: df_core::paths::inside::HUB_SOCKET.into(),
+            harness_dir: df_core::paths::inside::HARNESS_BIN.into(),
+            login_dir: "/opt/df/login".into(),
+            profile_dir: df_core::paths::inside::PROFILE.into(),
+        }
+    }
+}
+
+impl InitPaths {
+    pub fn agents_json(&self) -> PathBuf {
+        self.lab.join("state/agents.json")
+    }
+    pub fn homes(&self) -> PathBuf {
+        self.lab.join("home")
+    }
+    pub fn memory_db(&self) -> PathBuf {
+        self.lab.join("memory/memory.db")
+    }
+    pub fn agent_dir(&self, agent: &str) -> PathBuf {
+        self.homes().join(agent).join(".df")
+    }
+    pub fn harness_binary(&self, h: HarnessId) -> PathBuf {
+        self.harness_dir
+            .join(h.as_str())
+            .join(adapter(h).binary_name())
+    }
+}
+
+/// One message to deliver into a live session.
+#[derive(Debug, Clone, PartialEq)]
+struct Delivery {
+    mail_id: Option<String>,
+    from: String,
+    text: String,
+    internal: Option<Internal>,
+    /// Turns that crashed on this message so far.
+    attempts: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Internal {
+    Brief,
+    HandoverRequest,
+    HandoverSeed,
+}
+
+struct Runtime {
+    generation: u64,
+    pid: i32,
+    stdin: Option<ChildStdin>,
+    proto: Option<Box<dyn LiveProtocol>>,
+    queue: VecDeque<Delivery>,
+    current: Option<Delivery>,
+    last_event: Instant,
+    expected_exit: bool,
+    /// Text streamed during the current turn (fallback for harnesses whose result lacks it).
+    streamed: String,
+    started: Instant,
+    resumed: bool,
+}
+
+struct State {
+    table: AgentTable,
+    run: BTreeMap<String, Runtime>,
+    settings: LabSettings,
+    roles: RolesConfig,
+    profile: LabProfile,
+    stopping: bool,
+    pause_until: Option<DateTime<Utc>>,
+    generation: u64,
+    dirty: bool,
+    seen_mail: BTreeMap<String, Vec<String>>,
+    /// Agents waiting in backoff: name -> when to restart.
+    backoff: BTreeMap<String, (Instant, Duration)>,
+    /// Messages for running workers, run as a fresh follow-up job when the worker finishes.
+    followups: BTreeMap<String, Vec<(String, String)>>,
+}
+
+pub struct Supervisor {
+    st: Mutex<State>,
+    pub paths: InitPaths,
+    log: OwnerLog,
+}
+
+fn now_s() -> String {
+    Utc::now().to_rfc3339()
+}
+
+fn hub(paths: &InitPaths, req: &HubRequest) -> HubReply {
+    df_hub::proto::call(&paths.hub_socket, req)
+        .unwrap_or_else(|e| HubReply::err(format!("hub unreachable: {e}")))
+}
+
+impl Supervisor {
+    pub fn new(paths: InitPaths) -> Arc<Supervisor> {
+        let table = AgentTable::load(&paths.agents_json());
+        let settings =
+            serde_json::from_value(hub(&paths, &HubRequest::Settings).data).unwrap_or_default();
+        let roles =
+            serde_json::from_value(hub(&paths, &HubRequest::Roles).data).unwrap_or_default();
+        let profile =
+            LabProfile::load(&paths.profile_dir).unwrap_or_else(|_| LabProfile::builtin());
+        let log = OwnerLog::new(paths.lab.join("run/init.log"));
+        Arc::new(Supervisor {
+            st: Mutex::new(State {
+                table,
+                run: BTreeMap::new(),
+                settings,
+                roles,
+                profile,
+                stopping: false,
+                pause_until: None,
+                generation: 0,
+                dirty: true,
+                seen_mail: BTreeMap::new(),
+                backoff: BTreeMap::new(),
+                followups: BTreeMap::new(),
+            }),
+            paths,
+            log,
+        })
+    }
+
+    fn lock(&self) -> MutexGuard<'_, State> {
+        self.st.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn note(&self, msg: &str) {
+        let _ = self.log.append(msg);
+        eprintln!("df-init: {}", df_core::redact::redact(msg));
+    }
+
+    /// Re-reads role settings and the profile from the host (read at the moment of use).
+    fn refresh_settings(&self) {
+        let settings: Option<LabSettings> =
+            serde_json::from_value(hub(&self.paths, &HubRequest::Settings).data).ok();
+        let roles: Option<RolesConfig> =
+            serde_json::from_value(hub(&self.paths, &HubRequest::Roles).data).ok();
+        let profile = LabProfile::load(&self.paths.profile_dir).ok();
+        let mut st = self.lock();
+        if let Some(s) = settings {
+            st.settings = s;
+        }
+        if let Some(r) = roles {
+            st.roles = r;
+        }
+        if let Some(p) = profile {
+            st.profile = p;
+        }
+    }
+
+    /// Agents whose process is running (a dead runtime waiting for a restart does not count).
+    fn running_count(st: &State) -> u32 {
+        st.run.values().filter(|r| r.pid > 0).count() as u32
+    }
+
+    fn transcript(&self, agent: &str, line: &str) {
+        let _ = OwnerLog::new(self.paths.agent_dir(agent).join("transcript.log")).append(line);
+    }
+
+    fn publish(&self) {
+        let agents: Vec<_> = {
+            let mut st = self.lock();
+            if !st.dirty {
+                return;
+            }
+            st.dirty = false;
+            let _ = st.table.save(&self.paths.agents_json());
+            st.table.agents.values().map(|a| a.status()).collect()
+        };
+        let _ = hub(&self.paths, &HubRequest::Agents { agents });
+    }
+
+    fn set_state(st: &mut State, agent: &str, state: AgentState) {
+        if let Some(r) = st.table.agents.get_mut(agent) {
+            if r.state != state {
+                r.state = state;
+                st.dirty = true;
+            }
+            if state != AgentState::Working {
+                r.turn_started = None;
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------ starting agents
+
+    /// Starts the lab's agents after (re)start: the Orchestrator always, and every live session
+    /// that was running at the last Stop, on its saved session.
+    pub fn boot(self: &Arc<Self>) {
+        self.refresh_settings();
+        let to_resume: Vec<String> = {
+            let mut st = self.lock();
+            if !st.table.agents.contains_key("orchestrator") {
+                let s = st.roles.get(Role::Orchestrator);
+                let rec = AgentRecord {
+                    name: "orchestrator".into(),
+                    role: Role::Orchestrator,
+                    project: None,
+                    worktree: None,
+                    harness: s.harness,
+                    model: s.model,
+                    effort: s.effort,
+                    cwd: "/lab".into(),
+                    brief: String::new(),
+                    started_by: "lab".into(),
+                    session_id: None,
+                    session_started: false,
+                    state: AgentState::Starting,
+                    resume_on_start: true,
+                    restarts: 0,
+                    created: now_s(),
+                    pid: None,
+                    turn_started: None,
+                    last_event: None,
+                    result: None,
+                };
+                st.table.agents.insert("orchestrator".into(), rec);
+                st.dirty = true;
+            }
+            // Workers interrupted by the last Stop or crash are reported, not silently rerun.
+            let interrupted: Vec<(String, String)> = st
+                .table
+                .agents
+                .values()
+                .filter(|a| !a.is_live() && a.state.is_alive())
+                .map(|a| (a.name.clone(), a.started_by.clone()))
+                .collect();
+            for (w, by) in interrupted {
+                Self::set_state(&mut st, &w, AgentState::Stopped);
+                let _ = hub(
+                    &self.paths,
+                    &HubRequest::MailSend {
+                        from: w.clone(),
+                        to: by,
+                        body: format!(
+                            "Worker {w} was interrupted by a lab stop or crash; start it again if the task still needs it."
+                        ),
+                        kind: Kind::Result,
+                        reply_to: None,
+                    },
+                );
+            }
+            st.table
+                .agents
+                .values()
+                .filter(|a| a.is_live() && a.resume_on_start)
+                .map(|a| a.name.clone())
+                .collect()
+        };
+        for name in to_resume {
+            if let Err(e) = self.start_live(&name) {
+                self.note(&format!("{name} could not start: {e}"));
+                let mut st = self.lock();
+                Self::set_state(&mut st, &name, AgentState::Backoff);
+                let d = Duration::from_secs(st.settings.sessions.backoff_initial_secs);
+                st.backoff.insert(name, (Instant::now() + d, d));
+            }
+        }
+        self.publish();
+    }
+
+    /// `team start`: records and starts a new agent.
+    pub fn team_start(
+        self: &Arc<Self>,
+        caller: &str,
+        req: crate::proto::TeamStart,
+    ) -> Result<String, String> {
+        self.refresh_settings();
+        let role: Role = req.role.parse()?;
+        if role == Role::Orchestrator {
+            return Err("there is one Orchestrator per lab; it is started by the lab".into());
+        }
+        let caller_role = self.lock().table.agents.get(caller).map(|a| a.role);
+        if !matches!(
+            caller_role,
+            Some(Role::Orchestrator) | Some(Role::Coordinator)
+        ) && caller != "host"
+        {
+            return Err(format!(
+                "{caller} cannot start agents; only the Orchestrator and the Coordinators run teams"
+            ));
+        }
+        if role == Role::Coordinator && caller_role == Some(Role::Coordinator) {
+            return Err(
+                "a Coordinator cannot start another Coordinator; ask the Orchestrator".into(),
+            );
+        }
+        let project = match (&req.project, caller_role) {
+            (Some(p), _) => Some(p.clone()),
+            (None, Some(Role::Coordinator)) => self
+                .lock()
+                .table
+                .agents
+                .get(caller)
+                .and_then(|a| a.project.clone()),
+            _ => None,
+        };
+        if let Some(p) = &project
+            && !df_core::paths::valid_name(p)
+        {
+            return Err(format!("invalid project name \"{p}\""));
+        }
+        if role == Role::Coordinator && project.is_none() {
+            return Err("a Coordinator needs --project".into());
+        }
+        let cwd = match (&project, &req.worktree) {
+            (Some(p), Some(w)) => {
+                if !df_core::paths::valid_name(w) {
+                    return Err(format!("invalid worktree name \"{w}\""));
+                }
+                let dir = self
+                    .paths
+                    .lab
+                    .join("projects")
+                    .join(p)
+                    .join("worktrees")
+                    .join(w);
+                if !dir.is_dir() {
+                    return Err(format!(
+                        "worktree {p}/{w} does not exist; create it with `dark-factory project worktree add {p} {w}`"
+                    ));
+                }
+                format!("/lab/projects/{p}/worktrees/{w}")
+            }
+            (Some(p), None) => {
+                let dir = self.paths.lab.join("projects").join(p);
+                let _ = std::fs::create_dir_all(&dir);
+                format!("/lab/projects/{p}")
+            }
+            (None, Some(_)) => return Err("--worktree needs --project".into()),
+            (None, None) => "/lab".into(),
+        };
+        let brief = match req.brief.strip_prefix('@') {
+            Some(file) => {
+                std::fs::read_to_string(self.paths.lab.join(file.trim_start_matches("/lab/")))
+                    .or_else(|_| std::fs::read_to_string(file))
+                    .map_err(|e| format!("cannot read brief {file}: {e}"))?
+            }
+            None => req.brief.clone(),
+        };
+        if brief.trim().is_empty() && !role.is_leading() {
+            return Err("a worker needs a --brief with everything it must know".into());
+        }
+        let (name, harness) = {
+            let st = self.lock();
+            let s = st.roles.get(role);
+            let harness: HarnessId = match &req.harness {
+                Some(h) => h.parse()?,
+                None => s.harness,
+            };
+            let name = match &req.name {
+                Some(n) if df_core::paths::valid_name(n) => n.clone(),
+                Some(n) => return Err(format!("invalid agent name \"{n}\"")),
+                None => st.table.new_name(role, project.as_deref()),
+            };
+            if let Some(existing) = st.table.agents.get(&name)
+                && (existing.state.is_alive() || st.run.contains_key(&name))
+            {
+                return Err(format!("{name} is already running"));
+            }
+            (name, harness)
+        };
+        let bin = self.paths.harness_binary(harness);
+        if !bin.exists() {
+            return Err(format!(
+                "{role} is set to {harness}, which is not installed; install or log in, or pick another harness in Settings"
+            ));
+        }
+        let (model, effort) = {
+            let st = self.lock();
+            let s = st.roles.get(role);
+            let same = s.harness == harness;
+            (
+                req.model.clone().unwrap_or(if same {
+                    s.model.clone()
+                } else {
+                    default_model(harness)
+                }),
+                req.effort
+                    .clone()
+                    .or(if same { s.effort.clone() } else { None }),
+            )
+        };
+        let rec = AgentRecord {
+            name: name.clone(),
+            role,
+            project,
+            worktree: req.worktree.clone(),
+            harness,
+            model,
+            effort,
+            cwd,
+            brief,
+            started_by: caller.to_string(),
+            session_id: None,
+            session_started: false,
+            state: AgentState::Starting,
+            resume_on_start: role.is_leading(),
+            restarts: 0,
+            created: now_s(),
+            pid: None,
+            turn_started: None,
+            last_event: None,
+            result: None,
+        };
+        {
+            let mut st = self.lock();
+            st.table.agents.insert(name.clone(), rec);
+            st.dirty = true;
+        }
+        let r = if role.is_leading() {
+            self.start_live(&name)
+        } else {
+            self.start_worker(&name)
+        };
+        if let Err(e) = r {
+            let mut st = self.lock();
+            st.table.agents.remove(&name);
+            st.dirty = true;
+            drop(st);
+            self.publish();
+            return Err(e);
+        }
+        self.publish();
+        Ok(name)
+    }
+
+    fn slot(&self, name: &str, harness: HarnessId, worker: bool) -> Result<(), String> {
+        let running = Self::running_count(&self.lock());
+        let reply = hub(
+            &self.paths,
+            &HubRequest::Slot {
+                agent: name.into(),
+                harness: harness.as_str().into(),
+                running,
+                worker,
+            },
+        );
+        if !reply.ok {
+            return Err(reply
+                .error
+                .unwrap_or_else(|| "the host refused the agent slot".into()));
+        }
+        match reply.data.get("answer").and_then(|a| a.as_str()) {
+            Some("granted") => Ok(()),
+            _ => Err(reply
+                .data
+                .get("reason")
+                .and_then(|r| r.as_str())
+                .unwrap_or("the host refused the agent slot")
+                .to_string()),
+        }
+    }
+
+    fn launch_for(&self, st: &State, rec: &AgentRecord) -> Launch {
+        Launch {
+            role: rec.role,
+            agent: rec.name.clone(),
+            program: self.paths.harness_binary(rec.harness),
+            model: rec.model.clone(),
+            effort: rec.effort.clone(),
+            home: PathBuf::from("/lab/home").join(&rec.name),
+            cwd: PathBuf::from(&rec.cwd),
+            system_prompt: st.profile.instructions(rec.role),
+            max_turns: (!rec.is_live()).then_some(st.settings.sessions.worker_max_turns),
+        }
+    }
+
+    fn spawn(
+        &self,
+        rec: &AgentRecord,
+        spec: &df_harness::CommandSpec,
+    ) -> Result<std::process::Child, String> {
+        let cwd = self
+            .paths
+            .lab
+            .join(spec.cwd.strip_prefix("/lab").unwrap_or(&spec.cwd));
+        let mut cmd = Command::new(&spec.program);
+        cmd.args(&spec.args)
+            .env_clear()
+            .envs(&spec.env)
+            .current_dir(if self.paths.lab == Path::new("/lab") {
+                spec.cwd.clone()
+            } else {
+                cwd
+            })
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
+        let _ = std::fs::create_dir_all(self.paths.agent_dir(&rec.name));
+        let launch_record = json!({"argv": spec.argv(), "cwd": spec.cwd, "ts": now_s()});
+        let _ = df_core::fsutil::write_json_atomic(
+            &self.paths.agent_dir(&rec.name).join("launch.json"),
+            &launch_record,
+            0o600,
+        );
+        df_sandbox::exec::spawn_tracked(&mut cmd).map_err(|e| {
+            format!(
+                "cannot start {} for {}: {e}",
+                spec.program.display(),
+                rec.name
+            )
+        })
+    }
+
+    fn prepare_home(&self, st: &State, rec: &AgentRecord, launch: &Launch) -> Result<(), String> {
+        let h = adapter(rec.harness);
+        let stage = self.paths.login_dir.join(rec.harness.as_str());
+        df_sandbox::home::prepare(&self.paths.homes(), h.as_ref(), &st.profile, launch, &stage)
+            .map(|_| ())
+            .map_err(|e| format!("cannot prepare home of {}: {e}", rec.name))
+    }
+
+    /// Starts (or restarts) a live session, resuming its saved session when there is one.
+    pub fn start_live(self: &Arc<Self>, name: &str) -> Result<(), String> {
+        self.refresh_settings();
+        let (rec, harness) = {
+            let st = self.lock();
+            let rec = st
+                .table
+                .agents
+                .get(name)
+                .cloned()
+                .ok_or_else(|| format!("no agent {name}"))?;
+            (rec.clone(), rec.harness)
+        };
+        // Role settings are read at the moment of use: a changed roles.toml applies to this start.
+        let rec = {
+            let mut st = self.lock();
+            if rec.role == Role::Orchestrator {
+                let s = st.roles.get(Role::Orchestrator);
+                if let Some(r) = st.table.agents.get_mut(name) {
+                    if r.harness != s.harness {
+                        r.session_id = None;
+                        r.session_started = false;
+                    }
+                    r.harness = s.harness;
+                    r.model = s.model;
+                    r.effort = s.effort;
+                }
+            }
+            st.table.agents.get(name).cloned().expect("record")
+        };
+        if !self.paths.harness_binary(rec.harness).exists() {
+            return Err(format!(
+                "{} is set to {}, which is not installed; install or log in, or pick another harness in Settings",
+                rec.role, rec.harness
+            ));
+        }
+        self.slot(name, harness, false)?;
+        let h = adapter(rec.harness);
+        // A session with a finished turn is resumed. One that never finished a turn holds no
+        // conversation: it starts again on a fresh id (its old id may already exist in the store).
+        let session = match (&rec.session_id, rec.session_started) {
+            (Some(id), true) => SessionStart::Resume { id: id.clone() },
+            _ => SessionStart::New {
+                id: uuid::Uuid::new_v4().to_string(),
+            },
+        };
+        let (launch, spec) = {
+            let st = self.lock();
+            let launch = self.launch_for(&st, &rec);
+            self.prepare_home(&st, &rec, &launch)?;
+            let spec = h.live_command(&st.profile, &launch, &session);
+            (launch, spec)
+        };
+        let mut child = self.spawn(&rec, &spec)?;
+        let pid = child.id() as i32;
+        let mut proto = h.live_protocol(&launch, &session);
+        let mut stdin = child.stdin.take();
+        if let Some(i) = stdin.as_mut() {
+            for line in proto.start() {
+                let _ = writeln!(i, "{line}");
+            }
+        }
+        let resumed = matches!(session, SessionStart::Resume { .. });
+        let generation = {
+            let mut st = self.lock();
+            st.generation += 1;
+            let generation = st.generation;
+            let mut queue = VecDeque::new();
+            if !resumed {
+                // A fresh session gets a short brief of its memory scope, never a dump.
+                if let Some(brief) = self.memory_brief(&rec) {
+                    queue.push_back(Delivery {
+                        mail_id: None,
+                        from: "lab".into(),
+                        text: brief,
+                        internal: Some(Internal::Brief),
+                        attempts: 0,
+                    });
+                }
+                if rec.role == Role::Coordinator && !rec.brief.trim().is_empty() {
+                    queue.push_back(Delivery {
+                        mail_id: None,
+                        from: rec.started_by.clone(),
+                        text: rec.brief.clone(),
+                        internal: None,
+                        attempts: 0,
+                    });
+                }
+            }
+            // A handover seed waiting in the old runtime survives the restart.
+            if let Some(old) = st.run.remove(name) {
+                for d in old.current.into_iter().chain(old.queue) {
+                    if d.internal != Some(Internal::Brief) || !resumed {
+                        queue.push_back(d);
+                    }
+                }
+            }
+            st.run.insert(
+                name.to_string(),
+                Runtime {
+                    generation,
+                    pid,
+                    stdin,
+                    proto: Some(proto),
+                    queue,
+                    current: None,
+                    last_event: Instant::now(),
+                    expected_exit: false,
+                    streamed: String::new(),
+                    started: Instant::now(),
+                    resumed,
+                },
+            );
+            let has_work = st.run.get(name).is_some_and(|rt| !rt.queue.is_empty());
+            if let Some(r) = st.table.agents.get_mut(name) {
+                r.pid = Some(pid);
+                r.session_id = Some(session.id().to_string());
+                r.state = if has_work {
+                    AgentState::Starting
+                } else {
+                    AgentState::Idle
+                };
+                r.resume_on_start = true;
+                r.last_event = Some(now_s());
+            }
+            st.dirty = true;
+            generation
+        };
+        self.note(&format!(
+            "{name} started: {} {} pid {pid} ({})",
+            rec.harness,
+            rec.model,
+            if resumed {
+                format!("resumed session {}", session.id())
+            } else {
+                format!("new session {}", session.id())
+            }
+        ));
+        self.watch(name, generation, child);
+        Ok(())
+    }
+
+    fn memory_brief(&self, rec: &AgentRecord) -> Option<String> {
+        let caller = match rec.role {
+            Role::Orchestrator => Caller::orchestrator(),
+            Role::Coordinator => Caller {
+                agent: rec.name.clone(),
+                role: Role::Coordinator,
+                project: rec.project.clone(),
+            },
+            _ => return None,
+        };
+        let m = Memory::open(&self.paths.memory_db()).ok()?;
+        let b = m.brief(&caller, 600).ok()?;
+        (b.lines().count() > 1).then(|| format!("[lab] Start-up brief. You are {} in the Dark Factory lab.\n\n{b}\nAcknowledge briefly.", rec.name))
+    }
+
+    /// Starts a worker's one-shot job.
+    fn start_worker(self: &Arc<Self>, name: &str) -> Result<(), String> {
+        let rec = self
+            .lock()
+            .table
+            .agents
+            .get(name)
+            .cloned()
+            .ok_or("no such agent")?;
+        self.slot(name, rec.harness, true)?;
+        let h = adapter(rec.harness);
+        let spec = {
+            let st = self.lock();
+            let launch = self.launch_for(&st, &rec);
+            self.prepare_home(&st, &rec, &launch)?;
+            h.oneshot_command(&st.profile, &launch, &rec.brief)
+        };
+        let mut child = self.spawn(&rec, &spec)?;
+        drop(child.stdin.take());
+        let pid = child.id() as i32;
+        {
+            let mut st = self.lock();
+            st.generation += 1;
+            let generation = st.generation;
+            st.run.insert(
+                name.into(),
+                Runtime {
+                    generation,
+                    pid,
+                    stdin: None,
+                    proto: None,
+                    queue: VecDeque::new(),
+                    current: None,
+                    last_event: Instant::now(),
+                    expected_exit: false,
+                    streamed: String::new(),
+                    started: Instant::now(),
+                    resumed: false,
+                },
+            );
+            if let Some(r) = st.table.agents.get_mut(name) {
+                r.pid = Some(pid);
+                r.state = AgentState::Working;
+                r.turn_started = Some(now_s());
+            }
+            st.dirty = true;
+        }
+        self.transcript(
+            name,
+            &format!("brief from {}: {}", rec.started_by, rec.brief),
+        );
+        let me = self.clone();
+        let name = name.to_string();
+        thread::spawn(move || me.run_worker(&name, rec, child));
+        Ok(())
+    }
+
+    fn run_worker(self: Arc<Self>, name: &str, rec: AgentRecord, mut child: std::process::Child) {
+        let mut out = child.stdout.take().expect("piped");
+        let mut err = child.stderr.take().expect("piped");
+        let eh = thread::spawn(move || {
+            let mut s = String::new();
+            let _ = err.read_to_string(&mut s);
+            s
+        });
+        let mut stdout = String::new();
+        let _ = out.read_to_string(&mut stdout);
+        let status = child.wait();
+        df_sandbox::exec::untrack(child.id() as i32);
+        let stderr = eh.join().unwrap_or_default();
+        let code = status.as_ref().ok().and_then(|s| s.code());
+        let h = adapter(rec.harness);
+        let result = h.parse_oneshot(&stdout, &stderr, code);
+        let _ = OwnerLog::new(self.paths.agent_dir(name).join("stderr.log")).append(&stderr);
+        self.record_usage(&rec, &result, 1);
+        let stopped = self.lock().run.get(name).is_some_and(|r| r.expected_exit);
+        if let Some(limit) = &result.usage_limit {
+            let reply = hub(
+                &self.paths,
+                &HubRequest::UsageLimit {
+                    harness: rec.harness.as_str().into(),
+                    agent: name.into(),
+                    resets_at: limit.resets_at.map(|t| t.timestamp()),
+                    message: limit.message.clone(),
+                    parked_message: Some(format!("worker:{name}")),
+                },
+            );
+            self.apply_pause(&reply);
+        } else if !result.ok && !stopped {
+            let detail = result
+                .error
+                .clone()
+                .unwrap_or_else(|| "no reason given".into());
+            let _ = hub(
+                &self.paths,
+                &HubRequest::TurnFailed {
+                    agent: name.into(),
+                    exit_code: code,
+                    detail,
+                },
+            );
+        }
+        let summary = if result.ok {
+            result.text.clone()
+        } else {
+            format!("FAILED: {}", result.error.clone().unwrap_or_default())
+        };
+        self.transcript(
+            name,
+            &format!(
+                "result ({}): {summary}",
+                if result.ok { "ok" } else { "failed" }
+            ),
+        );
+        {
+            let mut st = self.lock();
+            st.run.remove(name);
+            if let Some(r) = st.table.agents.get_mut(name) {
+                r.pid = None;
+                r.result = Some(summary.chars().take(4000).collect());
+                r.state = if stopped {
+                    AgentState::Stopped
+                } else if result.ok {
+                    AgentState::Done
+                } else {
+                    AgentState::Failed
+                };
+                r.turn_started = None;
+            }
+            st.dirty = true;
+        }
+        if result.usage_limit.is_none()
+            && !stopped
+            && self
+                .lock()
+                .followups
+                .get(name)
+                .is_some_and(|f| !f.is_empty())
+            && let Err(e) = self.start_followup(name)
+        {
+            self.note(&format!("{name}: follow-up could not start: {e}"));
+        }
+        if result.usage_limit.is_none() {
+            let body = format!(
+                "Worker {name} ({}) finished {}:\n\n{summary}",
+                rec.role,
+                if result.ok { "ok" } else { "with a failure" }
+            );
+            let _ = hub(
+                &self.paths,
+                &HubRequest::MailSend {
+                    from: name.into(),
+                    to: rec.started_by.clone(),
+                    body: body.clone(),
+                    kind: Kind::Result,
+                    reply_to: None,
+                },
+            );
+            // Task results are written to the team's memory without anyone having to remember.
+            if let Some(p) = &rec.project
+                && let Ok(m) = Memory::open(&self.paths.memory_db())
+            {
+                let caller = Caller {
+                    agent: rec.started_by.clone(),
+                    role: Role::Coordinator,
+                    project: Some(p.clone()),
+                };
+                let _ = m.add(
+                    &caller,
+                    NewEntry {
+                        scope: Scope::Project(p.clone()),
+                        shared: false,
+                        source: Source::Task,
+                        title: format!("{name} result"),
+                        body: summary.chars().take(4000).collect(),
+                        links: vec![format!("/lab/home/{name}/.df/transcript.log")],
+                    },
+                );
+            }
+        }
+        self.publish();
+    }
+
+    /// Starts a worker's follow-up job: a fresh one-shot whose brief holds everything.
+    fn start_followup(self: &Arc<Self>, name: &str) -> Result<(), String> {
+        let msgs = self.lock().followups.remove(name).unwrap_or_default();
+        if msgs.is_empty() {
+            return Ok(());
+        }
+        {
+            let mut st = self.lock();
+            let r = st.table.agents.get_mut(name).ok_or("no such agent")?;
+            let previous = r.result.clone().unwrap_or_default();
+            let notes: String = msgs
+                .iter()
+                .map(|(f, m)| format!("- from {f}: {m}\n"))
+                .collect();
+            r.brief = format!(
+                "{}\n\n## Your previous result\n\n{previous}\n\n## Follow-up\n\n{notes}",
+                r.brief
+            );
+            r.result = None;
+            st.dirty = true;
+        }
+        self.start_worker(name)
+    }
+
+    fn record_usage(&self, rec: &AgentRecord, r: &TurnResult, turns: u64) {
+        let record = df_hub::usage::UsageRecord {
+            ts: Utc::now(),
+            harness: rec.harness,
+            model: rec.model.clone(),
+            role: rec.role,
+            agent: rec.name.clone(),
+            team: rec.project.clone(),
+            project: rec.project.clone(),
+            tokens: r.usage.total(),
+            turns,
+            duration_ms: r.duration_ms.unwrap_or(0),
+        };
+        let _ = hub(&self.paths, &HubRequest::Usage { record });
+    }
+
+    fn apply_pause(&self, reply: &HubReply) {
+        if let Some(until) = reply
+            .data
+            .get("until")
+            .and_then(|u| u.as_str())
+            .and_then(|u| DateTime::parse_from_rfc3339(u).ok())
+        {
+            self.lock().pause_until = Some(until.with_timezone(&Utc));
+        }
+    }
+
+    // ------------------------------------------------------------------ live session I/O
+
+    fn watch(self: &Arc<Self>, name: &str, generation: u64, mut child: std::process::Child) {
+        let out = child.stdout.take().expect("piped");
+        let err = child.stderr.take().expect("piped");
+        let me = self.clone();
+        let n = name.to_string();
+        thread::spawn(move || {
+            for line in BufReader::new(out).lines() {
+                let Ok(line) = line else { break };
+                me.on_line(&n, generation, &line);
+            }
+        });
+        let n = name.to_string();
+        let errlog = OwnerLog::new(self.paths.agent_dir(name).join("stderr.log"));
+        let tail = Arc::new(Mutex::new(VecDeque::<String>::new()));
+        let t2 = tail.clone();
+        thread::spawn(move || {
+            for line in BufReader::new(err).lines() {
+                let Ok(line) = line else { break };
+                let _ = errlog.append(&line);
+                let mut t = t2.lock().unwrap_or_else(|e| e.into_inner());
+                t.push_back(line);
+                if t.len() > 20 {
+                    t.pop_front();
+                }
+            }
+        });
+        let me = self.clone();
+        thread::spawn(move || {
+            let status = child.wait();
+            df_sandbox::exec::untrack(child.id() as i32);
+            thread::sleep(Duration::from_millis(50));
+            let tail: Vec<String> = tail
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter()
+                .cloned()
+                .collect();
+            me.on_exit(&n, generation, status.ok(), tail.join("\n"));
+        });
+    }
+
+    fn write_lines(rt: &mut Runtime, lines: Vec<String>) {
+        if let Some(i) = rt.stdin.as_mut() {
+            for l in lines {
+                if writeln!(i, "{l}").and_then(|_| i.flush()).is_err() {
+                    break;
+                }
+            }
+        }
+    }
+
+    fn on_line(self: &Arc<Self>, name: &str, generation: u64, line: &str) {
+        let mut ended = Vec::new();
+        {
+            let mut st = self.lock();
+            let Some(rt) = st.run.get_mut(name) else {
+                return;
+            };
+            if rt.generation != generation {
+                return;
+            }
+            rt.last_event = Instant::now();
+            let Some(proto) = rt.proto.as_mut() else {
+                return;
+            };
+            let (events, writes) = proto.on_line(line);
+            Self::write_lines(rt, writes);
+            let mut session = None;
+            let mut fatal = None;
+            let mut rates = Vec::new();
+            for e in events {
+                match e {
+                    LiveEvent::SessionId(id) => session = Some(id),
+                    LiveEvent::TextDelta(t) => rt.streamed.push_str(&t),
+                    LiveEvent::TurnEnded(r) => ended.push(r),
+                    LiveEvent::Rate(r) => rates.push(r),
+                    LiveEvent::Fatal(f) => fatal = Some(f),
+                    _ => {}
+                }
+            }
+            let harness = st.table.agents.get(name).map(|r| r.harness);
+            if let Some(r) = st.table.agents.get_mut(name) {
+                r.last_event = Some(now_s());
+                if let Some(id) = session
+                    && r.session_id.as_deref() != Some(&id)
+                {
+                    r.session_id = Some(id);
+                }
+                if r.state == AgentState::Hung {
+                    r.state = AgentState::Working;
+                }
+            }
+            st.dirty = true;
+            drop(st);
+            for r in rates {
+                if let Some(h) = harness {
+                    let _ = hub(
+                        &self.paths,
+                        &HubRequest::Rate {
+                            rate: df_hub::usage::ReportedRate {
+                                harness: h,
+                                utilization: r.utilization,
+                                resets_at: r.resets_at,
+                                ts: Utc::now(),
+                            },
+                        },
+                    );
+                }
+            }
+            if let Some(f) = fatal {
+                self.note(&format!("{name}: {f}"));
+                let _ = hub(
+                    &self.paths,
+                    &HubRequest::TurnFailed {
+                        agent: name.into(),
+                        exit_code: None,
+                        detail: f,
+                    },
+                );
+            }
+        }
+        for r in ended {
+            self.on_turn_end(name, r);
+        }
+    }
+
+    fn on_turn_end(self: &Arc<Self>, name: &str, mut r: TurnResult) {
+        let (rec, delivery, handover_limit) = {
+            let mut st = self.lock();
+            let limit = st.settings.sessions.handover_tokens;
+            let Some(rt) = st.run.get_mut(name) else {
+                return;
+            };
+            let streamed = std::mem::take(&mut rt.streamed);
+            if r.text.trim().is_empty() {
+                r.text = streamed;
+            }
+            let d = rt.current.take();
+            let rec = st.table.agents.get(name).cloned();
+            if let Some(rec) = st.table.agents.get_mut(name) {
+                rec.session_started = true;
+                if let Some(id) = &r.session_id {
+                    rec.session_id = Some(id.clone());
+                }
+            }
+            Self::set_state(&mut st, name, AgentState::Idle);
+            st.dirty = true;
+            (rec, d, limit)
+        };
+        let Some(rec) = rec else { return };
+        self.record_usage(&rec, &r, 1);
+        let Some(d) = delivery else { return };
+        self.transcript(
+            name,
+            &format!(
+                "turn {} ({}): {}",
+                if r.ok { "ok" } else { "failed" },
+                d.from,
+                r.text.chars().take(2000).collect::<String>()
+            ),
+        );
+        // A plan usage limit: pause new work, park the message (it stays unacknowledged and is
+        // delivered again after the reset), never retry before it.
+        if let Some(limit) = &r.usage_limit {
+            let reply = hub(
+                &self.paths,
+                &HubRequest::UsageLimit {
+                    harness: rec.harness.as_str().into(),
+                    agent: name.into(),
+                    resets_at: limit.resets_at.map(|t| t.timestamp()),
+                    message: limit.message.clone(),
+                    parked_message: Some(d.text.clone()),
+                },
+            );
+            self.apply_pause(&reply);
+            if let Some(rt) = self.lock().run.get_mut(name) {
+                rt.queue.push_front(d);
+            }
+            self.publish();
+            return;
+        }
+        if !r.ok {
+            let detail = r.error.clone().unwrap_or_else(|| "no reason given".into());
+            let _ = hub(
+                &self.paths,
+                &HubRequest::TurnFailed {
+                    agent: name.into(),
+                    exit_code: None,
+                    detail: detail.clone(),
+                },
+            );
+            if d.from == "user" {
+                let _ = hub(
+                    &self.paths,
+                    &HubRequest::MailSend {
+                        from: name.into(),
+                        to: "user".into(),
+                        body: format!("The turn failed: {}", df_core::redact::redact(&detail)),
+                        kind: Kind::TurnError,
+                        reply_to: d.mail_id.clone(),
+                    },
+                );
+            }
+        } else if d.from == "user" {
+            let _ = hub(
+                &self.paths,
+                &HubRequest::MailSend {
+                    from: name.into(),
+                    to: "user".into(),
+                    body: r.text.clone(),
+                    kind: Kind::Chat,
+                    reply_to: d.mail_id.clone(),
+                },
+            );
+        }
+        if let Some(id) = &d.mail_id {
+            let _ = hub(
+                &self.paths,
+                &HubRequest::MailAck {
+                    mailbox: name.into(),
+                    id: id.clone(),
+                },
+            );
+        }
+        match d.internal {
+            Some(Internal::HandoverRequest) if r.ok => self.finish_handover(name, &rec, &r.text),
+            _ => {
+                let over = r.context_tokens.is_some_and(|c| c > handover_limit);
+                if over && d.internal.is_none() {
+                    self.note(&format!("{name}: context {} tokens is past the handover limit {handover_limit}; asking for a handover summary", r.context_tokens.unwrap_or(0)));
+                    if let Some(rt) = self.lock().run.get_mut(name) {
+                        rt.queue.push_front(Delivery {
+                            mail_id: None,
+                            from: "lab".into(),
+                            text: "[lab] Your conversation is long. Write a handover summary for your successor session: the user's facts and preferences, decisions and their reasons, work in progress, open questions and next steps. Be complete but concise; it is all the next session will see besides the lab memory.".into(),
+                            internal: Some(Internal::HandoverRequest),
+                            attempts: 0,
+                        });
+                    }
+                }
+            }
+        }
+        self.publish();
+        self.pump();
+    }
+
+    /// Ends the old session and starts a fresh one whose first message is the handover summary.
+    fn finish_handover(self: &Arc<Self>, name: &str, rec: &AgentRecord, summary: &str) {
+        if let Ok(m) = Memory::open(&self.paths.memory_db()) {
+            let (caller, scope) = match rec.role {
+                Role::Orchestrator => (Caller::orchestrator(), Scope::Lab),
+                _ => (
+                    Caller {
+                        agent: rec.name.clone(),
+                        role: Role::Coordinator,
+                        project: rec.project.clone(),
+                    },
+                    Scope::Project(rec.project.clone().unwrap_or_default()),
+                ),
+            };
+            let _ = m.add(
+                &caller,
+                NewEntry {
+                    scope,
+                    shared: false,
+                    source: Source::Handover,
+                    title: format!(
+                        "handover of {name} session {}",
+                        rec.session_id.clone().unwrap_or_default()
+                    ),
+                    body: summary.chars().take(df_memory::MAX_BODY - 64).collect(),
+                    links: vec![],
+                },
+            );
+        }
+        self.note(&format!(
+            "{name}: handover written; starting a fresh session from it"
+        ));
+        {
+            let mut st = self.lock();
+            if let Some(rt) = st.run.get_mut(name) {
+                rt.expected_exit = true;
+                rt.queue.push_front(Delivery {
+                    mail_id: None,
+                    from: "lab".into(),
+                    text: format!("[lab] This session continues a previous one. Handover summary from your previous session:\n\n{summary}"),
+                    internal: Some(Internal::HandoverSeed),
+                    attempts: 0,
+                });
+            }
+            if let Some(r) = st.table.agents.get_mut(name) {
+                r.session_id = None;
+                r.session_started = false;
+            }
+        }
+        self.stop_process(name, Duration::from_secs(5));
+        let mut seed = None;
+        {
+            let mut st = self.lock();
+            if let Some(rt) = st.run.remove(name) {
+                seed = Some(rt.queue);
+            }
+        }
+        if let Err(e) = self.start_live(name) {
+            self.note(&format!(
+                "{name}: fresh session after handover failed to start: {e}"
+            ));
+            return;
+        }
+        if let Some(q) = seed
+            && let Some(rt) = self.lock().run.get_mut(name)
+        {
+            for d in q.into_iter().rev() {
+                if d.internal != Some(Internal::Brief) {
+                    rt.queue.push_front(d);
+                }
+            }
+        }
+        self.pump();
+    }
+
+    fn on_exit(
+        self: &Arc<Self>,
+        name: &str,
+        generation: u64,
+        status: Option<std::process::ExitStatus>,
+        stderr_tail: String,
+    ) {
+        use std::os::unix::process::ExitStatusExt;
+        let (expected, stopping, in_turn, resumed_quick, rec) = {
+            let mut st = self.lock();
+            let Some(rt) = st.run.get(name) else { return };
+            if rt.generation != generation {
+                return;
+            }
+            let rt = st.run.get(name).expect("runtime");
+            let info = (
+                rt.expected_exit,
+                st.stopping,
+                rt.current.is_some(),
+                rt.resumed && rt.started.elapsed() < Duration::from_secs(10),
+                st.table.agents.get(name).cloned(),
+            );
+            if let Some(rt) = st.run.get_mut(name) {
+                rt.pid = 0;
+                rt.stdin = None;
+            }
+            if let Some(r) = st.table.agents.get_mut(name) {
+                r.pid = None;
+            }
+            st.dirty = true;
+            info
+        };
+        let Some(rec) = rec else { return };
+        let code = status.and_then(|s| s.code());
+        let signal = status.and_then(|s| s.signal());
+        let why = format!(
+            "{name} exited ({}){}",
+            code.map_or_else(
+                || format!("signal {}", signal.unwrap_or(0)),
+                |c| format!("exit {c}")
+            ),
+            if stderr_tail.trim().is_empty() {
+                String::new()
+            } else {
+                format!(": {}", stderr_tail.trim())
+            }
+        );
+        if expected || stopping {
+            let mut st = self.lock();
+            if let Some(rt) = st.run.get(name)
+                && rt.generation == generation
+                && st.stopping
+            {
+                st.run.remove(name);
+            }
+            return;
+        }
+        self.note(&why);
+        if in_turn {
+            let _ = hub(
+                &self.paths,
+                &HubRequest::TurnFailed {
+                    agent: name.into(),
+                    exit_code: code,
+                    detail: why.clone(),
+                },
+            );
+            // A turn killed once (OOM, a kill) is retried on the resumed session. A message whose
+            // turn crashes twice is answered with the reason (the user can Retry) and
+            // acknowledged, so a message that crashes the harness cannot crash it forever.
+            let d = self
+                .lock()
+                .run
+                .get_mut(name)
+                .and_then(|rt| rt.current.take());
+            let d = match d {
+                Some(mut d) if d.attempts == 0 => {
+                    d.attempts += 1;
+                    if let Some(rt) = self.lock().run.get_mut(name) {
+                        rt.queue.push_front(d);
+                    }
+                    None
+                }
+                other => other,
+            };
+            if let Some(d) = d {
+                if d.from == "user" {
+                    let _ = hub(
+                        &self.paths,
+                        &HubRequest::MailSend {
+                            from: name.into(),
+                            to: "user".into(),
+                            body: format!(
+                                "The turn failed: {}",
+                                df_core::status::turn_error_line(name, code)
+                            ),
+                            kind: Kind::TurnError,
+                            reply_to: d.mail_id.clone(),
+                        },
+                    );
+                }
+                if let Some(id) = &d.mail_id {
+                    let _ = hub(
+                        &self.paths,
+                        &HubRequest::MailAck {
+                            mailbox: name.into(),
+                            id: id.clone(),
+                        },
+                    );
+                }
+            }
+        }
+        // A resume that fails at once because the session is truly gone starts fresh, with a warning.
+        let gone = resumed_quick
+            && (stderr_tail.contains("No conversation found")
+                || stderr_tail.to_lowercase().contains("session not found")
+                || stderr_tail.contains("not found"));
+        let mut st = self.lock();
+        if gone {
+            self.note(&format!(
+                "warning: {name}'s saved session {} is gone; starting a fresh session",
+                rec.session_id.clone().unwrap_or_default()
+            ));
+            if let Some(r) = st.table.agents.get_mut(name) {
+                r.session_id = None;
+                r.session_started = false;
+            }
+        }
+        let (delay, restarts) = {
+            let initial = Duration::from_secs(st.settings.sessions.backoff_initial_secs);
+            let cap = Duration::from_secs(st.settings.sessions.backoff_cap_secs);
+            let prev = st.backoff.get(name).map(|b| b.1);
+            let d = if gone {
+                Duration::ZERO
+            } else {
+                prev.map_or(initial, |p| (p * 2).min(cap))
+            };
+            let restarts = st.table.agents.get(name).map_or(0, |r| r.restarts) + 1;
+            (d, restarts)
+        };
+        let max = st.settings.sessions.max_restarts;
+        if let Some(r) = st.table.agents.get_mut(name) {
+            r.restarts = restarts;
+            r.state = if restarts > max {
+                AgentState::Failed
+            } else {
+                AgentState::Backoff
+            };
+        }
+        if restarts > max {
+            self.note(&format!(
+                "{name} failed {restarts} times in a row; giving up until the next lab start"
+            ));
+            st.run.remove(name);
+        } else {
+            st.backoff
+                .insert(name.into(), (Instant::now() + delay, delay));
+        }
+        st.dirty = true;
+    }
+
+    /// Delivers queued messages into idle live sessions.
+    pub fn pump(self: &Arc<Self>) {
+        let mut st = self.lock();
+        if st.stopping {
+            return;
+        }
+        let paused = st.pause_until.is_some_and(|u| u > Utc::now());
+        if paused {
+            return;
+        }
+        st.pause_until = None;
+        let names: Vec<String> = st.run.keys().cloned().collect();
+        for name in names {
+            let Some(rt) = st.run.get_mut(&name) else {
+                continue;
+            };
+            if rt.proto.is_none() || rt.current.is_some() || rt.expected_exit {
+                continue;
+            }
+            let Some(d) = rt.queue.pop_front() else {
+                continue;
+            };
+            let lines = rt.proto.as_mut().expect("live").send(&d.text);
+            Self::write_lines(rt, lines);
+            rt.current = Some(d.clone());
+            rt.last_event = Instant::now();
+            rt.streamed.clear();
+            if let Some(r) = st.table.agents.get_mut(&name) {
+                r.state = AgentState::Working;
+                r.turn_started = Some(now_s());
+            }
+            st.dirty = true;
+            let text: String = d.text.chars().take(2000).collect();
+            drop(st);
+            self.transcript(&name, &format!("message from {}: {text}", d.from));
+            if d.from == "user" && name == "orchestrator" {
+                // The user's facts are written to the lab memory without the agent having to remember.
+                if let Ok(m) = Memory::open(&self.paths.memory_db()) {
+                    let _ = m.add(
+                        &Caller::orchestrator(),
+                        NewEntry {
+                            scope: Scope::Lab,
+                            shared: false,
+                            source: Source::User,
+                            title: "user message".into(),
+                            body: d.text.chars().take(4000).collect(),
+                            links: d.mail_id.iter().map(|i| format!("mail:{i}")).collect(),
+                        },
+                    );
+                }
+            }
+            st = self.lock();
+        }
+    }
+
+    /// One supervision tick: new mail, deliveries, hang detection, backoff restarts, heartbeat.
+    pub fn tick(self: &Arc<Self>) {
+        // New mail for every live session.
+        let live: Vec<String> = self
+            .lock()
+            .run
+            .iter()
+            .filter(|(_, r)| r.proto.is_some())
+            .map(|(n, _)| n.clone())
+            .collect();
+        for name in live {
+            let reply = hub(
+                &self.paths,
+                &HubRequest::MailPending {
+                    mailbox: name.clone(),
+                },
+            );
+            let Ok(msgs) = serde_json::from_value::<Vec<df_hub::mail::Message>>(reply.data) else {
+                continue;
+            };
+            let mut st = self.lock();
+            let seen = st.seen_mail.entry(name.clone()).or_default().clone();
+            let Some(rt) = st.run.get_mut(&name) else {
+                continue;
+            };
+            let mut added = Vec::new();
+            for m in msgs {
+                let queued = rt
+                    .queue
+                    .iter()
+                    .chain(rt.current.iter())
+                    .any(|d| d.mail_id.as_deref() == Some(&m.id));
+                if queued || seen.contains(&m.id) {
+                    continue;
+                }
+                let text = match m.kind {
+                    Kind::Result | Kind::Report => format!("[{} → {}] {}", m.from, name, m.body),
+                    _ if m.from != "user" => format!("[message from {}] {}", m.from, m.body),
+                    _ => m.body.clone(),
+                };
+                rt.queue.push_back(Delivery {
+                    mail_id: Some(m.id.clone()),
+                    from: m.from.clone(),
+                    text,
+                    internal: None,
+                    attempts: 0,
+                });
+                added.push(m.id);
+            }
+            st.seen_mail.entry(name.clone()).or_default().extend(added);
+        }
+        // Hang detection: a turn with no event for longer than the hang limit.
+        let hang = Duration::from_secs(self.lock().settings.sessions.hang_secs);
+        let hung: Vec<String> = {
+            let mut st = self.lock();
+            let names: Vec<String> = st
+                .run
+                .iter()
+                .filter(|(_, r)| {
+                    r.proto.is_some()
+                        && r.current.is_some()
+                        && !r.expected_exit
+                        && r.last_event.elapsed() > hang
+                })
+                .map(|(n, _)| n.clone())
+                .collect();
+            for n in &names {
+                Self::set_state(&mut st, n, AgentState::Hung);
+            }
+            names
+        };
+        if !hung.is_empty() {
+            self.publish();
+        }
+        for n in hung {
+            self.note(&format!(
+                "{n} is hung: no event for {}s in a turn; restarting it on the same session",
+                hang.as_secs()
+            ));
+            let _ = hub(
+                &self.paths,
+                &HubRequest::TurnFailed {
+                    agent: n.clone(),
+                    exit_code: None,
+                    detail: format!("{n} hung: no output for {}s", hang.as_secs()),
+                },
+            );
+            let pid = self.lock().run.get(&n).map(|r| r.pid).filter(|p| *p > 0);
+            if let Some(pid) = pid {
+                // SAFETY: killing the agent's own process group; on_exit restarts it.
+                unsafe { libc::kill(-pid, libc::SIGKILL) };
+            }
+        }
+        // Backoff restarts.
+        let due: Vec<String> = {
+            let st = self.lock();
+            if st.stopping {
+                Vec::new()
+            } else {
+                st.backoff
+                    .iter()
+                    .filter(|(_, (t, _))| *t <= Instant::now())
+                    .map(|(n, _)| n.clone())
+                    .collect()
+            }
+        };
+        for n in due {
+            let keep = {
+                let mut st = self.lock();
+                let b = st.backoff.get(&n).copied();
+                if let Some(r) = st.table.agents.get_mut(&n) {
+                    r.state = AgentState::Restarting;
+                }
+                st.dirty = true;
+                b
+            };
+            match self.start_live(&n) {
+                Ok(()) => {
+                    // Keep the backoff step until the session proves itself for a while.
+                    let me = self.clone();
+                    let name = n.clone();
+                    thread::spawn(move || {
+                        thread::sleep(Duration::from_secs(60));
+                        let mut st = me.lock();
+                        if st.run.contains_key(&name) {
+                            st.backoff.remove(&name);
+                        }
+                    });
+                    let mut st = self.lock();
+                    if let Some(b) = keep {
+                        st.backoff.insert(
+                            n.clone(),
+                            (Instant::now() + Duration::from_secs(86400 * 365), b.1),
+                        );
+                    }
+                }
+                Err(e) => {
+                    self.note(&format!("{n} restart failed: {e}"));
+                    let mut st = self.lock();
+                    let cap = Duration::from_secs(st.settings.sessions.backoff_cap_secs);
+                    let next = keep.map_or(Duration::from_secs(5), |b| (b.1 * 2).min(cap));
+                    st.backoff.insert(n.clone(), (Instant::now() + next, next));
+                    Self::set_state(&mut st, &n, AgentState::Backoff);
+                }
+            }
+        }
+        self.pump();
+        self.publish();
+    }
+
+    /// The Orchestrator heartbeat: sent while its process runs and is not hung.
+    pub fn heartbeat(&self) {
+        let alive = {
+            let st = self.lock();
+            st.run.contains_key("orchestrator")
+                && st
+                    .table
+                    .agents
+                    .get("orchestrator")
+                    .is_some_and(|r| r.state != AgentState::Hung)
+        };
+        if alive {
+            let _ = hub(&self.paths, &HubRequest::Heartbeat);
+        }
+    }
+
+    /// Restarts parked workers whose pause is over.
+    pub fn resume_parked(self: &Arc<Self>) {
+        if self.lock().pause_until.is_some_and(|u| u > Utc::now()) {
+            return;
+        }
+        let reply = hub(&self.paths, &HubRequest::TakeParked);
+        let Ok(items) = serde_json::from_value::<Vec<df_hub::control::Parked>>(reply.data) else {
+            return;
+        };
+        for p in items {
+            if p.message.starts_with("worker:") {
+                let name = p.agent.clone();
+                let ok = self.lock().table.agents.contains_key(&name);
+                if ok && let Err(e) = self.start_worker(&name) {
+                    self.note(&format!("parked worker {name} could not resume: {e}"));
+                }
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------ team commands
+
+    pub fn send(self: &Arc<Self>, from: &str, to: &str, message: &str) -> Result<(), String> {
+        let exists = self
+            .lock()
+            .table
+            .agents
+            .get(to)
+            .map(|a| (a.is_live(), a.state));
+        match exists {
+            None => return Err(format!("no agent {to}")),
+            Some((false, state)) => {
+                // Workers have no session: the message becomes a fresh follow-up job, with the
+                // original brief, the previous result and the message in its brief.
+                let running = self.lock().run.contains_key(to);
+                if running {
+                    self.lock()
+                        .followups
+                        .entry(to.into())
+                        .or_default()
+                        .push((from.into(), message.into()));
+                    self.transcript(to, &format!("follow-up queued from {from}: {message}"));
+                    return Ok(());
+                }
+                if state == AgentState::Stopped {
+                    return Err(format!("{to} was stopped; start a new worker"));
+                }
+                self.lock()
+                    .followups
+                    .entry(to.into())
+                    .or_default()
+                    .push((from.into(), message.into()));
+                return self.start_followup(to);
+            }
+            _ => {}
+        }
+        let r = hub(
+            &self.paths,
+            &HubRequest::MailSend {
+                from: from.into(),
+                to: to.into(),
+                body: message.into(),
+                kind: Kind::Chat,
+                reply_to: None,
+            },
+        );
+        if !r.ok {
+            return Err(r.error.unwrap_or_default());
+        }
+        Ok(())
+    }
+
+    pub fn status(&self, agent: Option<&str>) -> Result<serde_json::Value, String> {
+        let st = self.lock();
+        match agent {
+            Some(a) => st
+                .table
+                .agents
+                .get(a)
+                .map(|r| json!(r.status()))
+                .ok_or_else(|| format!("no agent {a}")),
+            None => Ok(json!(
+                st.table
+                    .agents
+                    .values()
+                    .map(|r| r.status())
+                    .collect::<Vec<_>>()
+            )),
+        }
+    }
+
+    pub fn logs(&self, agent: &str, lines: usize) -> Result<String, String> {
+        let rec = self
+            .lock()
+            .table
+            .agents
+            .get(agent)
+            .cloned()
+            .ok_or_else(|| format!("no agent {agent}"))?;
+        let t = std::fs::read_to_string(self.paths.agent_dir(agent).join("transcript.log"))
+            .unwrap_or_default();
+        let mut out: Vec<&str> = t.lines().rev().take(lines).collect();
+        out.reverse();
+        let mut s = out.join("\n");
+        if let Some(r) = rec.result {
+            s.push_str(&format!("\n\nresult: {r}"));
+        }
+        Ok(s)
+    }
+
+    /// Stops one agent's process: closed stdin, then SIGTERM, then SIGKILL.
+    fn stop_process(&self, name: &str, grace: Duration) {
+        let pid = {
+            let mut st = self.lock();
+            let Some(rt) = st.run.get_mut(name) else {
+                return;
+            };
+            rt.expected_exit = true;
+            drop(rt.stdin.take());
+            rt.pid
+        };
+        if pid <= 0 {
+            return;
+        }
+        let gone = |pid: i32| {
+            !df_core::fsutil::pid_alive(pid)
+                || std::fs::read_to_string(format!("/proc/{pid}/stat"))
+                    .is_ok_and(|s| s.split(") ").nth(1).is_some_and(|r| r.starts_with('Z')))
+        };
+        let wait = |pid: i32, d: Duration| {
+            let end = Instant::now() + d;
+            while Instant::now() < end && !gone(pid) {
+                thread::sleep(Duration::from_millis(25));
+            }
+            gone(pid)
+        };
+        if wait(pid, grace) {
+            return;
+        }
+        // SAFETY: signalling the agent's own process group.
+        unsafe { libc::kill(-pid, libc::SIGTERM) };
+        if wait(pid, grace) {
+            return;
+        }
+        // SAFETY: as above.
+        unsafe { libc::kill(-pid, libc::SIGKILL) };
+        wait(pid, Duration::from_secs(5));
+    }
+
+    pub fn team_stop(self: &Arc<Self>, name: &str, done: bool) -> Result<(), String> {
+        if !self.lock().table.agents.contains_key(name) {
+            return Err(format!("no agent {name}"));
+        }
+        let grace = Duration::from_secs(self.lock().settings.sessions.stop_grace_secs);
+        self.stop_process(name, grace);
+        let mut st = self.lock();
+        st.run.remove(name);
+        st.backoff.remove(name);
+        if let Some(r) = st.table.agents.get_mut(name) {
+            r.resume_on_start = false;
+            r.pid = None;
+            r.state = if done {
+                AgentState::Done
+            } else {
+                AgentState::Stopped
+            };
+        }
+        st.dirty = true;
+        drop(st);
+        self.publish();
+        Ok(())
+    }
+
+    pub fn team_restart(self: &Arc<Self>, name: &str) -> Result<(), String> {
+        let live = self
+            .lock()
+            .table
+            .agents
+            .get(name)
+            .map(|a| a.is_live())
+            .ok_or_else(|| format!("no agent {name}"))?;
+        if !live {
+            return Err(format!("{name} is a worker; start a new one instead"));
+        }
+        if self.lock().run.contains_key(name) {
+            let grace = Duration::from_secs(self.lock().settings.sessions.stop_grace_secs);
+            self.stop_process(name, grace);
+            thread::sleep(Duration::from_millis(100));
+            self.lock().run.remove(name);
+        }
+        self.lock().backoff.remove(name);
+        let r = self.start_live(name);
+        self.publish();
+        r
+    }
+
+    /// Lab Stop: every live session finishes its current turn (up to a timeout), then every agent
+    /// is stopped (closed stdin, SIGTERM, SIGKILL). Files are kept; live sessions that were running
+    /// are marked to resume at the next start.
+    pub fn shutdown(self: &Arc<Self>) {
+        let (turn_timeout, grace) = {
+            let mut st = self.lock();
+            st.stopping = true;
+            (
+                Duration::from_secs(st.settings.sessions.stop_turn_timeout_secs),
+                Duration::from_secs(st.settings.sessions.stop_grace_secs),
+            )
+        };
+        self.note("lab stop: waiting for turns in progress to finish");
+        let end = Instant::now() + turn_timeout;
+        while Instant::now() < end
+            && self
+                .lock()
+                .run
+                .values()
+                .any(|r| r.proto.is_some() && r.current.is_some())
+        {
+            thread::sleep(Duration::from_millis(50));
+        }
+        self.note("lab stop: stopping every agent");
+        let names: Vec<String> = self.lock().run.keys().cloned().collect();
+        let handles: Vec<_> = names
+            .into_iter()
+            .map(|n| {
+                let me = self.clone();
+                thread::spawn(move || me.stop_process(&n, grace))
+            })
+            .collect();
+        for h in handles {
+            let _ = h.join();
+        }
+        let mut st = self.lock();
+        let names: Vec<String> = st.table.agents.keys().cloned().collect();
+        for n in names {
+            let r = st.table.agents.get_mut(&n).expect("record");
+            r.pid = None;
+            if r.state.is_alive() || matches!(r.state, AgentState::Backoff | AgentState::Restarting)
+            {
+                r.state = AgentState::Stopped;
+            }
+        }
+        st.run.clear();
+        st.dirty = true;
+        drop(st);
+        self.publish();
+    }
+
+    pub fn caller_of_pid(&self, mut pid: i32) -> Option<String> {
+        let st = self.lock();
+        let by_pid: BTreeMap<i32, String> = st
+            .run
+            .iter()
+            .filter(|(_, r)| r.pid > 0)
+            .map(|(n, r)| (r.pid, n.clone()))
+            .collect();
+        for _ in 0..64 {
+            if let Some(n) = by_pid.get(&pid) {
+                return Some(n.clone());
+            }
+            let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+            let ppid: i32 = stat
+                .rsplit(") ")
+                .next()?
+                .split_whitespace()
+                .nth(1)?
+                .parse()
+                .ok()?;
+            if ppid <= 1 {
+                return None;
+            }
+            pid = ppid;
+        }
+        None
+    }
+
+    pub fn record(&self, name: &str) -> Option<AgentRecord> {
+        self.lock().table.agents.get(name).cloned()
+    }
+}
+
+fn default_model(h: HarnessId) -> String {
+    match h {
+        HarnessId::ClaudeCode => "sonnet",
+        HarnessId::OpenCode => "opencode-go/deepseek-v4.1-flash",
+        HarnessId::Agy => "gemini-3.8-flash-medium",
+        HarnessId::Codex => "gpt-5.4-mini",
+    }
+    .into()
+}

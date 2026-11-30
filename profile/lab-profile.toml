@@ -1,0 +1,22 @@
+# The lab profile: the one setup every agent gets, on every harness.
+# Nothing from the user's own harness setup is used; only the login files are taken.
+# Edit it in the desktop's Settings (a copy is kept in <state-dir>/profile/).
+
+# Language for everything agents write into code and version control.
+language = "English"
+
+# Extra instructions appended after the role skill and the lab standards.
+extra_instructions = ""
+
+# Commit and PR attribution: none, matching the lab's git rules.
+attribution = false
+
+# The harness's own context compaction stays on only as a safety net below the factory's
+# handover limit (see lab.toml [sessions] handover_tokens).
+compaction_safety_net = true
+
+# MCP servers every agent gets. None by default. Example:
+# [mcp.servers.docs]
+# command = "/usr/bin/docs-mcp"
+# args = ["--stdio"]
+[mcp.servers]

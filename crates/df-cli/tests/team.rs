@@ -1,0 +1,301 @@
+//! Coordinators run their team inside the container; the host only guards the boundary.
+
+mod common;
+
+use std::time::Duration;
+
+use common::Lab;
+use df_core::status::AgentState;
+
+fn coordinator(lab: &Lab, project: &str) {
+    lab.ok(&[
+        "team",
+        "start",
+        "--role",
+        "coordinator",
+        "--project",
+        project,
+        "--brief",
+        &format!("Lead {project}."),
+    ]);
+    lab.wait_agent(
+        &format!("coordinator-{project}"),
+        |s| s == AgentState::Idle,
+        20,
+    );
+}
+
+fn audit_actions(lab: &Lab) -> Vec<String> {
+    df_core::audit::AuditLog::new(lab.paths.audit())
+        .entries()
+        .unwrap()
+        .into_iter()
+        .map(|e| e.action)
+        .collect()
+}
+
+#[test]
+fn team_commands_run_inside_the_container() {
+    let lab = Lab::new("team_cmds");
+    lab.start();
+    coordinator(&lab, "toy");
+    let before = audit_actions(&lab).len();
+    let c = "coordinator-toy";
+    let (out, err, code) = lab.inside(c, "dark-factory team start --role coder --harness claude-code --model haiku --effort low --brief 'FAKE:sleep 2 build the parser'");
+    assert_eq!(code, Some(0), "{err}");
+    let worker = out.trim().to_string();
+    assert_eq!(worker, "coder-1");
+    let (out, _, _) = lab.inside(c, "dark-factory team status coder-1");
+    assert!(
+        out.contains("coder-1") && out.contains("haiku") && out.contains("working"),
+        "{out}"
+    );
+    let argv = lab.launch_argv("coder-1");
+    assert!(
+        argv.windows(2).any(|w| w == ["--model", "haiku"])
+            && argv.windows(2).any(|w| w == ["--effort", "low"])
+    );
+    // A message to the running worker becomes a fresh follow-up job when it finishes.
+    let (_, err, code) = lab.inside(c, "dark-factory team send coder-1 also add tests");
+    assert_eq!(code, Some(0), "{err}");
+    lab.wait_for("the follow-up result", 30, || {
+        let (out, _, _) = lab.inside(c, "dark-factory team logs coder-1");
+        out.contains("Follow-up")
+            && out.contains("also add tests")
+            && lab.agent_state("coder-1") == Some(AgentState::Done)
+    });
+    let (out, _, _) = lab.inside(c, "dark-factory team logs coder-1");
+    assert!(out.contains("result"), "{out}");
+    // Stop: a new long job, then stopped.
+    lab.inside(
+        c,
+        "dark-factory team start --role tester --name tester-1 --brief 'FAKE:sleep 60 test'",
+    );
+    let (_, err, code) = lab.inside(c, "dark-factory team stop tester-1");
+    assert_eq!(code, Some(0), "{err}");
+    let (out, _, _) = lab.inside(c, "dark-factory team status tester-1");
+    assert!(out.contains("stopped"), "{out}");
+    // No host action besides the slot checks.
+    let actions: Vec<String> = audit_actions(&lab)[before..].to_vec();
+    assert!(actions.iter().all(|a| a == "slot"), "{actions:?}");
+    // The worker's result reached its Coordinator.
+    lab.wait_for("the result in the coordinator's transcript", 20, || {
+        std::fs::read_to_string(lab.paths.home(c).join(".df/transcript.log"))
+            .unwrap_or_default()
+            .contains("Worker coder-1")
+    });
+}
+
+#[test]
+fn team_start_limits_are_held_by_the_host() {
+    let lab = Lab::with("team_limits", |s| {
+        let t = std::fs::read_to_string(s.lab_toml()).unwrap();
+        std::fs::write(s.lab_toml(), t.replace("max_agents = 6", "max_agents = 2")).unwrap();
+    });
+    lab.start();
+    coordinator(&lab, "toy");
+    // Slot limit: the Orchestrator and the Coordinator fill both slots.
+    let (_, err, code) = lab.inside(
+        "coordinator-toy",
+        "dark-factory team start --role coder --brief x",
+    );
+    assert_ne!(code, Some(0));
+    assert!(err.contains("slot limit reached (2 of 2 running)"), "{err}");
+    lab.ok(&["team", "stop", "coordinator-toy"]);
+    // Paused for a usage limit.
+    let mut c = df_hub::control::Control::load(&lab.paths.dir);
+    let now = chrono::Utc::now();
+    c.pause_for_limit(
+        "claude-code",
+        Some(now + chrono::Duration::hours(1)),
+        "limit reached",
+        120,
+        now,
+    );
+    c.save(&lab.paths.dir).unwrap();
+    let o = lab.cmd(&["team", "start", "--role", "coder", "--brief", "x"]);
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(
+        !o.status.success() && err.contains("paused until") && err.contains("usage limit"),
+        "{err}"
+    );
+    // Kill switch.
+    let c = df_hub::control::Control {
+        killed: true,
+        ..Default::default()
+    };
+    c.save(&lab.paths.dir).unwrap();
+    let o = lab.cmd(&["team", "start", "--role", "coder", "--brief", "x"]);
+    assert!(
+        String::from_utf8_lossy(&o.stderr).contains("kill switch"),
+        "{}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+}
+
+#[test]
+fn workers_survive_coordinator_restart() {
+    let lab = Lab::new("survive");
+    lab.start();
+    coordinator(&lab, "toy");
+    let (out, err, code) = lab.inside(
+        "coordinator-toy",
+        "dark-factory team start --role coder --brief 'FAKE:sleep 6 long job'",
+    );
+    assert_eq!(code, Some(0), "{err}");
+    assert_eq!(out.trim(), "coder-1");
+    let worker_ns = lab.status().agent("coder-1").unwrap().pid.unwrap();
+    let worker_host = lab.host_pid(worker_ns).unwrap();
+    let session = lab
+        .status()
+        .agent("coordinator-toy")
+        .unwrap()
+        .session_id
+        .clone();
+    lab.kill_agent("coordinator-toy");
+    lab.wait_for("the coordinator back", 20, || {
+        lab.status()
+            .agent("coordinator-toy")
+            .is_some_and(|a| a.state == AgentState::Idle && a.pid.is_some())
+    });
+    assert_eq!(
+        lab.status().agent("coordinator-toy").unwrap().session_id,
+        session,
+        "not the same session"
+    );
+    assert!(
+        df_core::fsutil::pid_alive(worker_host),
+        "the worker died with its Coordinator"
+    );
+    let (out, _, _) = lab.inside("coordinator-toy", "dark-factory team status");
+    assert!(out.contains("coder-1") && out.contains("working"), "{out}");
+    lab.wait_agent("coder-1", |s| s == AgentState::Done, 30);
+    lab.wait_for(
+        "the result delivered to the restarted coordinator",
+        20,
+        || {
+            std::fs::read_to_string(lab.paths.home("coordinator-toy").join(".df/transcript.log"))
+                .unwrap_or_default()
+                .contains("Worker coder-1 (coder) finished ok")
+        },
+    );
+}
+
+#[test]
+fn outward_actions_use_the_broker() {
+    let lab = Lab::new("broker");
+    // A local "GitHub" for the dry-run broker.
+    let remote = lab.root.path().join("remote.git");
+    let seed = lab.root.path().join("seed");
+    let sh = |s: &str| {
+        assert!(
+            std::process::Command::new("sh")
+                .arg("-c")
+                .arg(s)
+                .status()
+                .unwrap()
+                .success(),
+            "{s}"
+        )
+    };
+    sh(&format!(
+        "git init -q --bare {r} && git init -q -b main {s} && cd {s} && echo x > a && git add a && git -c user.name=t -c user.email=t@l commit -qm i && git push -q {r} main && git push -q {r} main:develop",
+        r = remote.display(),
+        s = seed.display()
+    ));
+    let spec = lab.root.path().join("spec.md");
+    std::fs::write(&spec, "# T\n## Goal\ng\n## Scope\ns\n## Out of scope\no\n## Acceptance criteria\n- `sh check.sh`\n## Constraints\nc\n").unwrap();
+    lab.ok(&[
+        "project",
+        "add",
+        "toy",
+        "--repo",
+        "acme/toy",
+        "--spec",
+        spec.to_str().unwrap(),
+        "--clone-from",
+        remote.to_str().unwrap(),
+    ]);
+    lab.start();
+    coordinator(&lab, "toy");
+    let c = "coordinator-toy";
+    // No token, key or git credential exists in the container.
+    let (out, _, _) = lab.inside(c, "env; ls -A /lab/home/*/ /lab/home/*/.config 2>/dev/null; cat /lab/projects/toy/repo/.git/config; ls /home");
+    for bad in [
+        "GH_TOKEN",
+        "GITHUB_TOKEN",
+        "API_KEY",
+        ".git-credentials",
+        "hosts.yml",
+        "ghp_",
+        "github_pat_",
+    ] {
+        assert!(!out.contains(bad), "{bad} found in the lab:\n{out}");
+    }
+    // git push from inside fails.
+    let (_, err, code) = lab.inside(c, "cd /lab/projects/toy/repo && git checkout -qb df/x && git -c user.name=a -c user.email=a@l commit -q --allow-empty -m x && git push origin df/x");
+    assert_ne!(code, Some(0), "git push worked from inside the lab");
+    assert!(!err.is_empty());
+    // The broker push reaches the host broker.
+    let (out, err, code) = lab.inside(c, "dark-factory broker push --project toy --branch df/x");
+    assert_eq!(code, Some(0), "{out}{err}");
+    assert!(audit_actions(&lab).contains(&"broker".to_string()));
+    let refs = std::process::Command::new("git")
+        .args(["-C", remote.to_str().unwrap(), "branch", "--list", "df/x"])
+        .output()
+        .unwrap();
+    assert!(
+        String::from_utf8_lossy(&refs.stdout).contains("df/x"),
+        "branch not on the remote"
+    );
+    // A worker may not use the broker.
+    lab.inside(
+        c,
+        "dark-factory team start --role coder --name coder-9 --brief 'FAKE:sleep 20 x'",
+    );
+    let (_, err, code) = lab.inside(
+        "coder-9",
+        "dark-factory broker push --project toy --branch df/x",
+    );
+    assert_ne!(code, Some(0));
+    assert!(err.contains("worker"), "{err}");
+}
+
+#[test]
+fn escalation_reaches_the_user_and_other_teams_keep_working() {
+    let lab = Lab::new("escalation");
+    lab.start();
+    coordinator(&lab, "alpha");
+    coordinator(&lab, "beta");
+    let (_, err, code) = lab.inside("orchestrator", "dark-factory mail send --to user --question 'The alpha spec contradicts itself on storage: SQLite or Postgres?'");
+    assert_eq!(code, Some(0), "{err}");
+    let mail = df_hub::mail::Mail::new(&lab.paths.dir);
+    let q = mail
+        .read("user")
+        .into_iter()
+        .find(|m| m.kind == df_hub::mail::Kind::Question)
+        .expect("question in the chat");
+    assert!(q.body.contains("SQLite or Postgres"));
+    let notes = std::fs::read_to_string(lab.paths.dir.join("notifications.jsonl")).unwrap();
+    assert!(notes.contains("The Orchestrator has a question"), "{notes}");
+    // While the question waits, another team keeps working.
+    let (_, err, code) = lab.inside(
+        "orchestrator",
+        "dark-factory team send coordinator-beta keep going with the parser",
+    );
+    assert_eq!(code, Some(0), "{err}");
+    lab.wait_for("beta's turn", 20, || {
+        std::fs::read_to_string(
+            lab.paths
+                .home("coordinator-beta")
+                .join(".df/transcript.log"),
+        )
+        .unwrap_or_default()
+        .contains("turn ok (orchestrator): ok: [message from orchestrator] keep going")
+    });
+    // Only the Orchestrator talks to the user.
+    let (_, err, code) = lab.inside("coordinator-alpha", "dark-factory mail send --to user hi");
+    assert_ne!(code, Some(0));
+    assert!(err.contains("only the Orchestrator talks to the user"));
+    std::thread::sleep(Duration::from_millis(10));
+}

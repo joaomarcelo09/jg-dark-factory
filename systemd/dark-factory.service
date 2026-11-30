@@ -1,0 +1,19 @@
+[Unit]
+Description=Dark Factory lab (host service: container, broker, egress proxy, watchdog)
+Documentation=https://github.com/joaomarcelo09/jg-dark-factory
+After=default.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/dark-factory lab run --lab main
+ExecStop=/usr/bin/dark-factory lab stop --lab main --timeout 200
+# The service never drives systemctl itself.
+Environment=DF_NO_SYSTEMD=1
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=240
+KillMode=mixed
+Delegate=cpu memory pids
+
+[Install]
+WantedBy=default.target

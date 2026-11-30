@@ -1,0 +1,31 @@
+name: CI
+
+on:
+  push:
+    branches: [main, develop]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+  # Hosted runners have no delegated cgroup for user processes.
+  DF_ALLOW_NO_CGROUP: "1"
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - name: Allow unprivileged user namespaces (the lab container needs them)
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+      - name: System libraries for the desktop
+        run: sudo apt-get update && sudo apt-get install -y libxkbcommon-dev libwayland-dev libfontconfig1-dev
+      - run: cargo fmt --all --check
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - run: cargo test --workspace --locked
+      - name: No API keys or direct model API calls
+        run: '! grep -rnE "ANTHROPIC_API_KEY|OPENAI_API_KEY|GEMINI_API_KEY|/v1/messages|reqwest|ureq" crates/'
+      - run: cargo run --locked -p df-cli --bin dark-factory -- spec lint prd.md
+      - run: cargo run --locked -p df-cli --bin dark-factory -- e2e --dry-run

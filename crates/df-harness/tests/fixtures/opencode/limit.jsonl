@@ -1,0 +1,2 @@
+{"type":"step_start","timestamp":1796047043795,"sessionID":"ses_dd3410e88ffeZ4n7lT9CtwCmsl","part":{"type":"step-start"}}
+{"type":"error","timestamp":1796047043900,"sessionID":"ses_dd3410e88ffeZ4n7lT9CtwCmsl","error":{"name":"APIError","data":{"message":"429 Too Many Requests: usage limit reached for your OpenCode Go plan. Try again in 2h 14m.","statusCode":429}}}

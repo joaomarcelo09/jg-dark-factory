@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Dark Factory
+Comment=An autonomous software factory: AI coding agents turn specs into merged code
+Exec=dark-factory-desktop
+Icon=utilities-terminal
+Terminal=false
+Categories=Development;

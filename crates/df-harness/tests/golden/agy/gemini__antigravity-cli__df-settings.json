@@ -1,0 +1,16 @@
+{
+  "enableTerminalSandbox": false,
+  "permissions": {
+    "deny": [
+      "invoke_subagent",
+      "define_subagent",
+      "manage_subagents",
+      "browser_subagent",
+      "schedule",
+      "manage_task",
+      "delete_knowledge",
+      "run_workflow"
+    ]
+  },
+  "showFeedbackSurvey": false
+}

@@ -1,0 +1,32 @@
+[package]
+name = "df-sandbox"
+description = "The persistent, unprivileged lab container: namespaces, mounts, cgroup, recovery and streaming exec"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+df-core.workspace = true
+df-harness.workspace = true
+anyhow.workspace = true
+thiserror.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+libc.workspace = true
+nix.workspace = true
+chrono.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[[bin]]
+name = "df-sandbox-setup"
+path = "src/bin/setup.rs"
+
+[[bin]]
+name = "df-sandbox-testinit"
+path = "src/bin/testinit.rs"
+test = false
+
+[lints]
+workspace = true

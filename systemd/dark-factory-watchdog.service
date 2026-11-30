@@ -1,0 +1,7 @@
+[Unit]
+Description=Dark Factory watchdog check
+After=dark-factory.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/dark-factory watchdog check --lab main
