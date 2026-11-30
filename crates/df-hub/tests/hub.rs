@@ -319,6 +319,17 @@ impl Runner for FakeRunner {
     fn run(&self, _cwd: &Path, program: &str, args: &[String]) -> Result<String, String> {
         let line = format!("{program} {}", args.join(" "));
         self.0.lock().unwrap().push(line.clone());
+        if line.contains("statusCheckRollup") {
+            // PR 14 is red, every other PR green.
+            let failed = line.contains(" 14 ");
+            return Ok(serde_json::json!({"statusCheckRollup": [
+                {"name": "check", "status": "COMPLETED",
+                 "conclusion": if failed { "FAILURE" } else { "SUCCESS" },
+                 "detailsUrl": "https://github.com/acme/toy/actions/runs/46490207079/job/142100462987"},
+                {"context": "GitGuardian", "state": "SUCCESS", "targetUrl": "https://example.invalid"}
+            ]})
+            .to_string());
+        }
         if line.contains("baseRefName") {
             return Ok(if line.contains(" 13 ") {
                 "main".into()
@@ -387,6 +398,41 @@ fn broker_pushes_from_a_host_mirror_and_only_merges_into_develop() {
         })
         .ok
     );
+    // A red PR is never merged; its logs come from the run, not the job id.
+    let r = b.handle(&BrokerRequest::PrMerge {
+        project: "toy".into(),
+        pr: 14,
+    });
+    assert!(!r.ok && r.output.contains("not green"), "{}", r.output);
+    assert!(
+        !runner
+            .0
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|c| c.contains("pr merge 14")),
+        "merged a red PR"
+    );
+    let r = b.handle(&BrokerRequest::CiStatus {
+        project: "toy".into(),
+        pr: 14,
+    });
+    assert!(r.ok && r.output.starts_with("ci: fail"), "{}", r.output);
+    let r = b.handle(&BrokerRequest::CiLogs {
+        project: "toy".into(),
+        pr: 14,
+    });
+    assert!(r.ok, "{}", r.output);
+    assert!(
+        runner
+            .0
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|c| c.starts_with("gh run view 46490207079 --job 142100462987 --log-failed")),
+        "{:?}",
+        runner.0.lock().unwrap()
+    );
     let r = b.handle(&BrokerRequest::Push {
         project: "../etc".into(),
         branch: "x".into(),
@@ -424,4 +470,34 @@ fn mail_round_trip_ack_and_redaction() {
     assert_eq!(conv.len(), 2);
     assert!(!conv[1].body.contains("ghp_"));
     assert!(mail.send("a", "../x", "b", Kind::Chat, None).is_err());
+}
+
+#[test]
+fn ci_summary_reads_check_runs_and_statuses() {
+    use df_hub::broker::{CiVerdict, ci_summary, run_and_job};
+    let v = |j: serde_json::Value| ci_summary(&j.to_string()).unwrap();
+    let pending = v(serde_json::json!({"statusCheckRollup": [
+        {"name": "check", "status": "IN_PROGRESS", "conclusion": ""},
+        {"context": "lint", "state": "SUCCESS"}]}));
+    assert_eq!(pending.verdict, CiVerdict::Pending);
+    assert!(pending.text.starts_with("ci: pending"), "{}", pending.text);
+    let none = v(serde_json::json!({"statusCheckRollup": []}));
+    assert_eq!(none.verdict, CiVerdict::Pass);
+    assert!(none.text.contains("no checks"));
+    let err = v(
+        serde_json::json!({"statusCheckRollup": [{"context": "ext", "state": "ERROR", "targetUrl": "u"}]}),
+    );
+    assert_eq!(
+        (err.verdict, err.failed_urls),
+        (CiVerdict::Fail, vec!["u".to_string()])
+    );
+    assert_eq!(
+        run_and_job("https://github.com/o/r/actions/runs/11/job/22"),
+        Some(("11".into(), Some("22".into())))
+    );
+    assert_eq!(
+        run_and_job("https://github.com/o/r/actions/runs/11"),
+        Some(("11".into(), None))
+    );
+    assert_eq!(run_and_job("https://dashboard.gitguardian.com"), None);
 }
