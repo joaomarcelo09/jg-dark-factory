@@ -73,13 +73,23 @@ native-features-off)
   pass "no harness worktree, memory file or subagent in the lab"
   ;;
 lead)
+  agent_state() { df team status "$1" --json | python3 -c "import json,sys;print(json.load(sys.stdin)['state'])"; }
+  turn_wait() { # turn_wait <agent>: the sent message is picked up, and its turn ends
+    local s i
+    s=""
+    for i in $(seq 1 60); do s=$(agent_state "$1"); [[ "$s" == working ]] && break; sleep 0.5; done
+    [[ "$s" == working ]] || fail "$1 never picked up the message (state $s)"
+    for i in $(seq 1 480); do s=$(agent_state "$1"); [[ "$s" != working && "$s" != starting ]] && break; sleep 0.5; done
+    [[ "$s" != working ]] || fail "$1 still working after 240 s"
+  }
+  last_turn() { df team logs "$1" | awk '/turn (ok|failed)/{buf=$0; next} buf != ""{buf = buf "\n" $0} END{print buf}'; }
   for who in orchestrator coordinator-lead; do
     if [[ "$who" == coordinator-lead ]]; then df team start --role coordinator --project lead --name coordinator-lead --brief "You lead project lead. Wait for messages." >/dev/null; fi
     pid0=""
     for i in 1 2 3; do
       msg=$([[ $i == 1 ]] && echo "My favourite number is 7349. Reply ok." || echo "What is my favourite number? Reply with the number.")
       if [[ "$who" == orchestrator ]]; then b=$(user_count); df mail send "$msg" >/dev/null; r=$(wait_reply "" "$b" 300) || fail "$who turn $i"
-      else df team send coordinator-lead "$msg" >/dev/null; sleep 30; r=$(df team logs coordinator-lead | tail -3); fi
+      else df team send coordinator-lead "$msg" >/dev/null; turn_wait coordinator-lead; r=$(last_turn coordinator-lead); fi
       pid=$(df team status "$who" --json | python3 -c "import json,sys;print(json.load(sys.stdin).get('pid'))")
       [[ -z "$pid0" ]] && pid0=$pid; [[ "$pid" == "$pid0" ]] || fail "$who changed process"
       [[ $i -gt 1 ]] && { grep -q 7349 <<<"$r" || fail "$who forgot the fact: $r"; }
