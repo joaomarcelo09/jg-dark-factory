@@ -451,6 +451,16 @@ fn conformance_login_check_and_container_needs() {
             h.id()
         );
     }
+    // OpenCode 2.3 fetches its model catalog from models.opencode.ai; blocked, a provider
+    // model is unknown and `opencode run` hangs without output.
+    let oc = df_harness::adapter(HarnessId::OpenCode);
+    assert!(
+        oc.egress_hosts()
+            .iter()
+            .any(|e| e == "models.opencode.ai:443"),
+        "{:?}",
+        oc.egress_hosts()
+    );
     let home = tempfile::tempdir().unwrap();
     fs::create_dir_all(home.path().join(".claude")).unwrap();
     fs::write(

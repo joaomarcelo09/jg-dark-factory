@@ -29,7 +29,8 @@ pass() { echo "PASS: $*"; }
 fail() { echo "FAIL: $*" >&2; df lab stop >/dev/null 2>&1 || true; exit 1; }
 
 # The cheapest model each harness offers on the user's plan.
-cheap_model() {
+cheap_model() { # DF_LIVE_MODEL overrides the cheap default, e.g. a model newer than the harness's built-in catalog
+  [[ -n "${DF_LIVE_MODEL:-}" ]] && { echo "$DF_LIVE_MODEL"; return; }
   case "$1" in
     claude-code|claude) echo haiku ;;
     opencode) echo opencode-go/deepseek-v4.1-flash ;;
