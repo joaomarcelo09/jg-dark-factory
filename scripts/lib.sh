@@ -67,6 +67,13 @@ wait_reply() {
 user_count() { grep -c . "$(labdir)/mail/user.jsonl" 2>/dev/null || echo 0; }
 
 no_lab_processes() {
-  sleep 0.5
-  ! pgrep -f -- "--lab $LAB" >/dev/null && ! pgrep -f "$STATE" >/dev/null
+  # The daemon and the setup helper exit just after the stop returns: give them a moment
+  # instead of a single 0.5 s sample that races them.
+  for _ in $(seq 1 40); do
+    if ! pgrep -f -- "--lab $LAB" >/dev/null && ! pgrep -f "$STATE" >/dev/null; then
+      return 0
+    fi
+    sleep 0.5
+  done
+  return 1
 }
