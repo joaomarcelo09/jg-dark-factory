@@ -289,6 +289,93 @@ fn chat_scrolling_1000_messages_never_reparses() {
 }
 
 #[test]
+fn chat_scroll_jump_to_bottom() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = StatePaths::new(dir.path());
+    let lab = Lab {
+        paths: state.lab("main"),
+        state,
+    };
+    let (mut app, _) = App::with_lab(lab);
+    // Scrolled up while new messages arrive: the pill counts them.
+    app.chat.scrolled(false);
+    app.chat.sync(&[
+        mail("1", "orchestrator", "first", 0),
+        mail("2", "orchestrator", "newest", 1),
+    ]);
+    assert_eq!(app.chat.unseen, 2);
+    // Clicking "New messages" must land on the newest message, not jump to the top.
+    let _ = app.update(Message::JumpToBottom);
+    assert!(
+        app.chat.at_bottom,
+        "the pill click leaves the chat away from the bottom"
+    );
+    assert_eq!(app.chat.unseen, 0, "the pill survives the click");
+    let offset = app
+        .last_scroll
+        .expect("JumpToBottom must snap the chat scroll");
+    assert_eq!(
+        offset,
+        iced::widget::operation::RelativeOffset::START,
+        "JumpToBottom must snap to bottom (START)"
+    );
+    assert!(
+        App::is_bottom_offset(offset.y),
+        "JumpToBottom snapped to {offset:?}, away from the newest message"
+    );
+    assert_ne!(
+        offset,
+        iced::widget::operation::RelativeOffset::END,
+        "with anchor_bottom, END is the top of the conversation"
+    );
+    assert!(
+        App::is_bottom_offset(0.0),
+        "relative offset 0.0 with anchor_bottom must be bottom"
+    );
+    assert!(
+        !App::is_bottom_offset(1.0),
+        "relative offset 1.0 with anchor_bottom must not be bottom"
+    );
+}
+
+#[test]
+fn chat_scroll_after_send() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = StatePaths::new(dir.path());
+    let lab = Lab {
+        paths: state.lab("main"),
+        state,
+    };
+    let (mut app, _) = App::with_lab(lab);
+    app.chat.sync(&[mail("1", "orchestrator", "hello", 0)]);
+    app.chat
+        .composer
+        .perform(text_editor::Action::Edit(text_editor::Edit::Insert('h')));
+    let _ = app.update(Message::Send);
+    assert_eq!(app.chat.messages.len(), 2, "the sent message is missing");
+    assert_eq!(app.chat.messages[1].source, "h");
+    assert!(
+        app.chat.at_bottom,
+        "sending leaves the chat away from the bottom"
+    );
+    let offset = app.last_scroll.expect("Send must snap the chat scroll");
+    assert_eq!(
+        offset,
+        iced::widget::operation::RelativeOffset::START,
+        "Send must snap to bottom (START)"
+    );
+    assert!(
+        App::is_bottom_offset(offset.y),
+        "Send snapped to {offset:?}, away from the newest message"
+    );
+    assert_ne!(
+        offset,
+        iced::widget::operation::RelativeOffset::END,
+        "with anchor_bottom, END is the top of the conversation"
+    );
+}
+
+#[test]
 fn chat_links_and_references_are_clickable() {
     let refs =
         chat::references("See acme/widgets#42, /lab/projects/toy/src/main.rs and commit 3f9a2b1c.");
