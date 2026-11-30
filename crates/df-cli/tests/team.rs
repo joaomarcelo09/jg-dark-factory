@@ -404,3 +404,51 @@ fn escalation_reaches_the_user_and_other_teams_keep_working() {
     assert!(err.contains("only the Orchestrator talks to the user"));
     std::thread::sleep(Duration::from_millis(10));
 }
+
+#[test]
+fn delivering_a_project_stops_its_coordinator() {
+    let lab = Lab::new("deliver");
+    let mut board = df_core::model::Board::default();
+    for name in ["toy", "other"] {
+        board.projects.push(df_core::model::Project {
+            name: name.into(),
+            repo: format!("acme/{name}"),
+            spec_sha256: "x".into(),
+            state: df_core::model::ProjectState::InProgress,
+            blocked_reason: None,
+            coordinator: None,
+            queued: chrono::Utc::now().to_rfc3339(),
+            delivered: None,
+            merged_prs: vec![],
+        });
+    }
+    board.save(&lab.paths.board()).unwrap();
+    lab.start();
+    coordinator(&lab, "toy");
+    coordinator(&lab, "other");
+    let state = |p: &str| {
+        df_core::model::Board::load(&lab.paths.board())
+            .unwrap()
+            .get(p)
+            .unwrap()
+            .state
+    };
+    // Only the project's own Coordinator (or the Orchestrator) may change its state.
+    let (_, err, code) = lab.inside(
+        "coordinator-other",
+        "dark-factory project state toy delivered",
+    );
+    assert_ne!(code, Some(0));
+    assert!(err.contains("cannot change the state"), "{err}");
+    assert_eq!(state("toy"), df_core::model::ProjectState::InProgress);
+    let (_, err, code) = lab.inside(
+        "coordinator-toy",
+        "dark-factory project state toy delivered",
+    );
+    assert_eq!(code, Some(0), "{err}");
+    assert_eq!(state("toy"), df_core::model::ProjectState::Delivered);
+    // The finished project's Coordinator ends; the other team keeps running.
+    lab.wait_agent("coordinator-toy", |s| s == AgentState::Done, 20);
+    assert_eq!(lab.agent_state("coordinator-other"), Some(AgentState::Idle));
+    assert!(audit_actions(&lab).iter().any(|a| a == "project_state"));
+}

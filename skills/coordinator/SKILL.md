@@ -30,4 +30,7 @@ your project's scope plus the lab entries the Orchestrator shares.
 8. **Report** milestones, failures and questions to the Orchestrator:
    `dark-factory mail send --to orchestrator ...`.
 
-When the project is delivered, report it and clean up: remove merged worktrees.
+When you start, mark the project `dark-factory project state <p> in_progress`; when it is blocked
+on the user, `dark-factory project state <p> blocked "<reason>"`. When every task is merged, report
+the delivery to the Orchestrator, remove merged worktrees, then mark it
+`dark-factory project state <p> delivered`: your session ends after that turn.

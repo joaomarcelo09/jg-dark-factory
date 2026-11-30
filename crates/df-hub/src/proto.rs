@@ -80,6 +80,12 @@ pub enum HubRequest {
         action: String,
         detail: serde_json::Value,
     },
+    ProjectState {
+        actor: String,
+        project: String,
+        state: df_core::model::ProjectState,
+        reason: Option<String>,
+    },
     Roles,
     Settings,
     Status,

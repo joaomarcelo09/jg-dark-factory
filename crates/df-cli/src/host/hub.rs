@@ -368,6 +368,17 @@ impl Hub {
                 self.audit(&actor, &action, detail);
                 HubReply::ok(json!(null))
             }
+            HubRequest::ProjectState {
+                actor,
+                project,
+                state,
+                reason,
+            } => {
+                match crate::host::project::set_state(&self.lab, &project, state, reason, &actor) {
+                    Ok(()) => HubReply::ok(json!({"project": project, "state": state})),
+                    Err(e) => HubReply::err(e),
+                }
+            }
             HubRequest::Roles => HubReply::ok(serde_json::to_value(self.roles()).unwrap()),
             HubRequest::Settings => HubReply::ok(serde_json::to_value(self.settings()).unwrap()),
             HubRequest::Status => HubReply::ok(
