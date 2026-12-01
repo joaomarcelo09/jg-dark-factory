@@ -8,6 +8,8 @@ use df_core::paths::LabPaths;
 use df_hub::mail::{Kind, Mail};
 use df_memory::{Caller, Memory, NewEntry, Scope, Source};
 
+use crate::host::task;
+
 /// Lints, freezes and queues a spec as a project; clones the repository (on the host, with the
 /// host's credentials) into the lab; tells the Orchestrator.
 pub fn add(
@@ -82,6 +84,8 @@ pub fn add(
     };
     board.projects.push(project.clone());
     board.save(&lab.board()).map_err(|e| e.to_string())?;
+    // The queued project gets its first card: one task per spec version.
+    let _ = task::create_for_spec(lab, &project, &text, 1, true, "user");
     // Every frozen spec goes to the lab memory without anyone having to remember.
     if let Ok(m) = Memory::open(&lab.memory_db()) {
         let goal = df_core::spec::Spec::parse(&text)
@@ -185,7 +189,10 @@ pub fn add_version(
     project.spec_sha256 = frozen.sha256.clone();
     let repo = project.repo.clone();
     let coordinator = project.coordinator.clone();
+    let updated = project.clone();
     board.save(&lab.board()).map_err(|e| e.to_string())?;
+    // Every spec version has its own card.
+    let _ = task::create_for_spec(lab, &updated, &text, version.version, true, "user");
     if let Ok(m) = Memory::open(&lab.memory_db()) {
         let _ = m.add(&Caller::orchestrator(), NewEntry { scope: Scope::Lab, shared: false, source: Source::Spec, title: format!("spec {} of {name} ({repo})", version.version), body: format!("Project {name}, repository {repo}: spec version {} is /lab/specs/{}.md (sha256 {}).", version.version, frozen.sha256, frozen.sha256), links: vec![format!("/lab/specs/{}.md", frozen.sha256)] });
     }
@@ -406,11 +413,15 @@ pub fn set_state(
         .get_mut(name)
         .ok_or_else(|| format!("no project {name}"))?;
     p.state = state;
-    p.blocked_reason = reason;
+    p.blocked_reason = reason.clone();
     if state == ProjectState::Delivered {
         p.delivered = Some(Utc::now().to_rfc3339());
     }
     board.save(&lab.board()).map_err(|e| e.to_string())?;
+    // The project's current spec-version card follows its state.
+    if let Some(project) = board.get(name) {
+        let _ = task::sync_project_state(lab, project, reason.as_deref(), actor);
+    }
     df_core::audit::AuditLog::new(lab.audit())
         .append(
             actor,

@@ -90,6 +90,60 @@ pub enum MailInnerCmd {
     Read,
 }
 
+/// Read and write the lab's task cards, on the host or inside the lab.
+#[derive(Subcommand)]
+pub enum TaskCmd {
+    /// Create a task card for a project.
+    Create {
+        #[arg(long)]
+        title: String,
+        #[arg(long, default_value = "")]
+        description: String,
+        /// Project chip the task belongs to.
+        #[arg(long)]
+        project: String,
+        /// GitHub repository (default: the project's).
+        #[arg(long)]
+        repo: Option<String>,
+        /// Parent task key, for a subtask or follow-up.
+        #[arg(long)]
+        parent: Option<String>,
+        /// Queue the task for a worker now.
+        #[arg(long)]
+        queue: bool,
+    },
+    /// Move a task to another status.
+    Move {
+        key: String,
+        /// backlog, on_queue, working, testing, review, to_commit, to_push, to_open_pr, to_merge, done.
+        status: String,
+        /// Who moved it (default: the caller).
+        #[arg(long)]
+        who: Option<String>,
+    },
+    /// Append a note to a task's log.
+    Log { key: String, text: Vec<String> },
+    /// Set the task's plan, files and acceptance criteria (empty clears).
+    Details { key: String, text: Vec<String> },
+    /// Set the assigned worker and/or agent (empty clears).
+    Assign {
+        key: String,
+        #[arg(long)]
+        worker: Option<String>,
+        #[arg(long)]
+        agent: Option<String>,
+    },
+    /// Record a merged PR on the task.
+    Pr { key: String, pr: u64 },
+    /// Leave a comment on a task.
+    Comment { key: String, text: Vec<String> },
+    /// List the task cards.
+    List {
+        #[arg(long)]
+        json: bool,
+    },
+}
+
 #[derive(Subcommand)]
 pub enum RolesCmd {
     Show,

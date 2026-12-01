@@ -8,6 +8,7 @@ pub mod hub;
 pub mod lab;
 pub mod login_sync;
 pub mod project;
+pub mod task;
 pub mod watchdog;
 
 use std::io::Write;

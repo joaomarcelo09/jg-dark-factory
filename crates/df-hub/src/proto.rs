@@ -1,6 +1,7 @@
 //! The hub socket protocol: one JSON request per line, one JSON reply per line. Used by `df-init`
 //! from inside the container and by the CLI and desktop on the host.
 
+use df_core::tasks::TaskStatus;
 use serde::{Deserialize, Serialize};
 
 use crate::broker::BrokerRequest;
@@ -106,6 +107,55 @@ pub enum HubRequest {
     },
     /// The board.
     ProjectList,
+    /// Creates a task card for a project (host, Orchestrator or its Coordinator).
+    TaskCreate {
+        actor: String,
+        title: String,
+        description: String,
+        project: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        repo: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        parent: Option<String>,
+        queue: bool,
+    },
+    /// The lab's task list (any agent).
+    TaskList,
+    TaskMove {
+        actor: String,
+        key: String,
+        status: TaskStatus,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        who: Option<String>,
+    },
+    TaskLog {
+        actor: String,
+        key: String,
+        text: String,
+    },
+    TaskDetails {
+        actor: String,
+        key: String,
+        details: String,
+    },
+    TaskAssign {
+        actor: String,
+        key: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        worker: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        agent: Option<String>,
+    },
+    TaskPr {
+        actor: String,
+        key: String,
+        pr: u64,
+    },
+    TaskComment {
+        actor: String,
+        key: String,
+        text: String,
+    },
     /// A harness's model list, read by the supervisor inside the container. Served from the
     /// host's model cache, past its TTL (always when `refresh`).
     Models {

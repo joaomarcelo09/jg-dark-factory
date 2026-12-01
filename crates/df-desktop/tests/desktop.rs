@@ -2,10 +2,16 @@ use std::sync::Arc;
 
 use chrono::{Duration, Utc};
 use df_core::paths::StatePaths;
+use df_core::tasks::{
+    Finding, ReviewDecision, ReviewResult, StageChange, Task, TaskComment, TaskList, TaskLogEntry,
+    TaskStatus, TestResult, TestStatus,
+};
 use df_desktop::app::{App, Message, Tab, clipboard_text};
+use df_desktop::board_view;
 use df_desktop::chat::{self, Chat, Row, parse_count};
 use df_desktop::data::{AgentLog, Lab, NotifyPolicy, SettingsModel, last_error_detail};
 use df_desktop::failure::LogState;
+use df_desktop::observations;
 use df_hub::mail::{Kind, Message as Mail};
 use iced::widget::{markdown, text_editor};
 
@@ -706,6 +712,56 @@ fn settings_are_applied_every_saved_field_has_a_reader() {
                 expanded.set_archive_expanded("main", true);
                 a.archive_expanded("main") != expanded.archive_expanded("main")
             }
+            "board_project" => {
+                let list = df_core::tasks::TaskList {
+                    tasks: vec![df_core::tasks::Task {
+                        project: "toy".into(),
+                        ..df_core::tasks::Task::default()
+                    }],
+                };
+                let toy = df_desktop::board_view::build(
+                    &list,
+                    &df_desktop::board_view::Filter {
+                        project: Some("toy".into()),
+                        ..df_desktop::board_view::Filter::default()
+                    },
+                    true,
+                );
+                let shop = df_desktop::board_view::build(
+                    &list,
+                    &df_desktop::board_view::Filter {
+                        project: Some("shop".into()),
+                        ..df_desktop::board_view::Filter::default()
+                    },
+                    true,
+                );
+                toy.columns[0].count != shop.columns[0].count
+            }
+            "board_query" => {
+                let list = df_core::tasks::TaskList {
+                    tasks: vec![df_core::tasks::Task {
+                        title: "parser".into(),
+                        ..df_core::tasks::Task::default()
+                    }],
+                };
+                let matching = df_desktop::board_view::build(
+                    &list,
+                    &df_desktop::board_view::Filter {
+                        query: "parser".into(),
+                        ..df_desktop::board_view::Filter::default()
+                    },
+                    true,
+                );
+                let missing = df_desktop::board_view::build(
+                    &list,
+                    &df_desktop::board_view::Filter {
+                        query: "lexer".into(),
+                        ..df_desktop::board_view::Filter::default()
+                    },
+                    true,
+                );
+                matching.columns[0].count != missing.columns[0].count
+            }
             other => panic!("appearance field {other} has no reader; wire it or remove it"),
         };
         assert!(changed, "saving {f} changes nothing");
@@ -737,4 +793,271 @@ fn settings_are_applied_every_saved_field_has_a_reader() {
     assert!(s.set_model(Role::Coder, "gpt-9").is_err());
     assert!(s.set_effort(Role::Coder, Some("max")).is_err());
     s.set_effort(Role::Coder, Some("high")).unwrap();
+}
+
+/// A temporary lab with an empty tasks.json (and status.json when given agents).
+fn task_lab(dir: &tempfile::TempDir) -> Lab {
+    let state = StatePaths::new(dir.path());
+    let lab = Lab {
+        paths: state.lab("main"),
+        state,
+    };
+    std::fs::create_dir_all(&lab.paths.dir).unwrap();
+    lab
+}
+
+fn task(key: &str, status: TaskStatus) -> Task {
+    Task {
+        key: key.into(),
+        title: format!("Task {key}"),
+        project: "toy".into(),
+        status,
+        ..Task::default()
+    }
+}
+
+#[test]
+fn a_lab_with_tasks_json_renders_each_task_in_its_column() {
+    let dir = tempfile::tempdir().unwrap();
+    let lab = task_lab(&dir);
+    let mut tasks = Vec::new();
+    for (number, status) in [
+        (1, TaskStatus::Backlog),
+        (2, TaskStatus::OnQueue),
+        (3, TaskStatus::Working),
+        (4, TaskStatus::Testing),
+        (5, TaskStatus::Review),
+        (6, TaskStatus::ToMerge),
+        (7, TaskStatus::Done),
+    ] {
+        tasks.push(task(&format!("DF-{number}"), status));
+    }
+    TaskList { tasks }.save(&lab.paths.tasks()).unwrap();
+
+    let (mut app, _) = App::with_lab(lab);
+    let _ = app.update(Message::Tab(Tab::Board));
+    let _ = app.view();
+    assert_eq!(app.tasks().tasks.len(), 7);
+
+    let board = board_view::build(app.tasks(), &board_view::Filter::default(), true);
+    let keys = |column: usize| -> Vec<&str> {
+        board.columns[column]
+            .tasks
+            .iter()
+            .map(|task| task.key.as_str())
+            .collect()
+    };
+    assert_eq!(keys(0), ["DF-1", "DF-2"], "Backlog / Queued");
+    assert_eq!(keys(1), ["DF-3"], "In Progress");
+    assert_eq!(keys(2), ["DF-4", "DF-5"], "In Review / Verification");
+    assert_eq!(keys(3), ["DF-6", "DF-7"], "Done / Merged");
+    let counts: Vec<usize> = board.columns.iter().map(|column| column.count).collect();
+    assert_eq!(counts, [2, 1, 2, 2]);
+
+    // The same project is on several columns, because each task is its own card.
+    assert!(
+        board
+            .columns
+            .iter()
+            .all(|column| column.tasks.iter().all(|task| task.project == "toy"))
+    );
+}
+
+#[test]
+fn the_board_active_workers_chip_equals_the_lab_counter() {
+    fn agent(name: &str, role: &str, state: &str) -> df_core::status::AgentStatus {
+        serde_json::from_value(serde_json::json!({
+            "name": name,
+            "role": role,
+            "team": "main",
+            "harness": "claude-code",
+            "model": "sonnet",
+            "state": state,
+        }))
+        .unwrap()
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let lab = task_lab(&dir);
+    let mut status = df_core::status::LabStatus {
+        lab: "main".into(),
+        state: df_core::status::LabState::Running,
+        ..df_core::status::LabStatus::default()
+    };
+    status.agents = vec![
+        agent("orchestrator", "orchestrator", "working"),
+        agent("coordinator-main", "coordinator", "working"),
+        agent("coder-1", "coder", "working"),
+        agent("coder-2", "coder", "idle"),
+        agent("reviewer-1", "reviewer", "failed"),
+    ];
+    status.save(&lab.paths.status()).unwrap();
+
+    let (mut app, _) = App::with_lab(lab);
+    let _ = app.update(Message::Tab(Tab::Board));
+    let _ = app.view();
+
+    let lab_counter = observations::derive(&app.status().agents).active_count;
+    assert_eq!(lab_counter, 2, "only the two live workers are active");
+    assert_eq!(
+        app.board_active_workers(),
+        lab_counter,
+        "the Board chip and the Lab counter must use the same selector"
+    );
+}
+
+#[test]
+fn the_task_drawer_opens_survives_ticks_closes_and_disappears() {
+    let dir = tempfile::tempdir().unwrap();
+    let lab = task_lab(&dir);
+
+    let mut first = Task {
+        key: "DF-1".into(),
+        title: "Ship the drawer".into(),
+        description: "the user's own words".into(),
+        details: Some("# Plan\n\n- reuse **markdown**".into()),
+        project: "toy".into(),
+        repo: "acme/widgets".into(),
+        version: 2,
+        status: TaskStatus::Review,
+        merged_prs: vec![7, 9],
+        assigned_worker: Some("coder-1".into()),
+        agent: Some("agent-x".into()),
+        worktree: Some("wt-1".into()),
+        stage_entered_at: Some("2026-01-01T10:15:00Z".into()),
+        ..Task::default()
+    };
+    first.log = vec![
+        TaskLogEntry {
+            at: "2026-01-01T10:00:00Z".into(),
+            who: "coordinator".into(),
+            text: "moved to Working".into(),
+        },
+        TaskLogEntry {
+            at: "2026-01-01T10:15:00Z".into(),
+            who: "coder-1".into(),
+            text: "moved to Review".into(),
+        },
+    ];
+    first.comments = vec![TaskComment {
+        at: "2026-01-01T10:20:00Z".into(),
+        who: "user".into(),
+        text: "looks good".into(),
+    }];
+    first.history = vec![
+        StageChange {
+            status: TaskStatus::Backlog,
+            worker: Some("coordinator".into()),
+            at: "2026-01-01T09:00:00Z".into(),
+        },
+        StageChange {
+            status: TaskStatus::Working,
+            worker: Some("coder-1".into()),
+            at: "2026-01-01T10:00:00Z".into(),
+        },
+        StageChange {
+            status: TaskStatus::Review,
+            worker: Some("reviewer-1".into()),
+            at: "2026-01-01T10:15:00Z".into(),
+        },
+    ];
+    first.test_result = Some(TestResult {
+        status: TestStatus::Pass,
+        worker: Some("tester-1".into()),
+        summary: "all green".into(),
+        failures: Vec::new(),
+        at: "2026-01-01T10:10:00Z".into(),
+    });
+    first.review_result = Some(ReviewResult {
+        decision: ReviewDecision::Changes,
+        worker: Some("reviewer-1".into()),
+        findings: vec![Finding {
+            critical: true,
+            location: "src/board.rs".into(),
+            problem: "counts differ".into(),
+            required_action: "share the selector".into(),
+        }],
+        at: "2026-01-01T10:18:00Z".into(),
+    });
+    let second = task("DF-2", TaskStatus::Working);
+    let list = TaskList {
+        tasks: vec![first, second],
+    };
+    list.save(&lab.paths.tasks()).unwrap();
+
+    let (mut app, _) = App::with_lab(lab.clone());
+    let _ = app.update(Message::Tab(Tab::Board));
+    let _ = app.view();
+    assert!(app.task_drawer().is_none(), "the drawer starts closed");
+
+    let _ = app.update(Message::OpenTask("DF-9".into()));
+    assert!(
+        app.task_drawer().is_none(),
+        "a key that is not on the Board must not open an empty drawer"
+    );
+
+    let _ = app.update(Message::OpenTask("DF-1".into()));
+    assert_eq!(app.task_drawer(), Some("DF-1"));
+    let _ = app.view();
+
+    // Polling keeps the drawer open and picks up a changed details document.
+    let _ = app.update(Message::Tick);
+    assert_eq!(app.task_drawer(), Some("DF-1"));
+    let mut list = TaskList::load(&lab.paths.tasks()).unwrap();
+    list.get_mut("DF-1").unwrap().details = Some("# Plan v2\n\n- still open".into());
+    list.save(&lab.paths.tasks()).unwrap();
+    let _ = app.update(Message::Tick);
+    assert_eq!(app.task_drawer(), Some("DF-1"));
+    assert_eq!(
+        app.tasks().get("DF-1").unwrap().details.as_deref(),
+        Some("# Plan v2\n\n- still open")
+    );
+    let _ = app.view();
+
+    // Esc closes the drawer before it would clear the Board search.
+    let _ = app.update(Message::BoardSearch("drawer".into()));
+    let _ = app.update(Message::Escape);
+    assert!(app.task_drawer().is_none(), "Esc must close the drawer");
+    assert_eq!(
+        app.board_filter().query,
+        "drawer",
+        "Esc closed the search too"
+    );
+    let _ = app.update(Message::BoardSearch(String::new()));
+
+    // The Close button message.
+    let _ = app.update(Message::OpenTask("DF-1".into()));
+    let _ = app.update(Message::CloseTask);
+    assert!(app.task_drawer().is_none());
+
+    // A task that disappears from tasks.json closes its drawer on the next tick.
+    let _ = app.update(Message::OpenTask("DF-1".into()));
+    assert_eq!(app.task_drawer(), Some("DF-1"));
+    let remaining = TaskList {
+        tasks: vec![task("DF-2", TaskStatus::Working)],
+    };
+    remaining.save(&lab.paths.tasks()).unwrap();
+    let _ = app.update(Message::Tick);
+    assert!(
+        app.task_drawer().is_none(),
+        "the drawer stayed open for a task that disappeared"
+    );
+    let _ = app.view();
+}
+
+#[test]
+fn refresh_now_reads_a_new_tasks_json_immediately() {
+    let dir = tempfile::tempdir().unwrap();
+    let lab = task_lab(&dir);
+    let (mut app, _) = App::with_lab(lab.clone());
+    assert!(app.tasks().tasks.is_empty());
+
+    TaskList {
+        tasks: vec![task("DF-1", TaskStatus::Working)],
+    }
+    .save(&lab.paths.tasks())
+    .unwrap();
+    let _ = app.update(Message::RefreshNow);
+    assert_eq!(app.tasks().tasks.len(), 1);
+    assert_eq!(app.tasks().tasks[0].key, "DF-1");
 }

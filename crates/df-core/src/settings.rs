@@ -242,6 +242,12 @@ pub struct Appearance {
     pub notifications: bool,
     /// Teams whose Historical Workers Archive the user expanded; every other team stays collapsed.
     pub expanded_teams: Vec<String>,
+    /// The Board's selected project scope; `None` is "All Projects".
+    #[serde(default)]
+    pub board_project: Option<String>,
+    /// The Board's search text.
+    #[serde(default)]
+    pub board_query: String,
 }
 
 impl Default for Appearance {
@@ -253,6 +259,8 @@ impl Default for Appearance {
             composer_max_lines: 8,
             notifications: true,
             expanded_teams: Vec::new(),
+            board_project: None,
+            board_query: String::new(),
         }
     }
 }
@@ -330,6 +338,29 @@ mod tests {
         // A desktop.toml from before the field still loads, with every archive collapsed.
         let old: Appearance = toml::from_str("theme = \"dark\"\n").unwrap();
         assert!(!old.archive_expanded("toy"));
+    }
+
+    #[test]
+    fn the_board_scope_and_search_round_trip_through_desktop_toml() {
+        let mut a = Appearance::default();
+        assert_eq!(a.board_project, None);
+        assert_eq!(a.board_query, "");
+        let default_back: Appearance =
+            toml::from_str(&toml::to_string_pretty(&a).unwrap()).unwrap();
+        assert_eq!(
+            default_back, a,
+            "All Projects and no search must round trip"
+        );
+
+        a.board_project = Some("toy".into());
+        a.board_query = "parser".into();
+        let back: Appearance = toml::from_str(&toml::to_string_pretty(&a).unwrap()).unwrap();
+        assert_eq!(back, a);
+
+        // A desktop.toml from before the fields still loads on All Projects with no search.
+        let old: Appearance = toml::from_str("theme = \"dark\"\n").unwrap();
+        assert_eq!(old.board_project, None);
+        assert_eq!(old.board_query, "");
     }
 
     #[test]

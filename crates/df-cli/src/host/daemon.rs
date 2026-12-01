@@ -432,7 +432,10 @@ pub fn disk_guard(state: &StatePaths, _lab: &LabPaths, hub: &Hub) -> Option<Stri
         }
         !had
     });
-    if paused && fresh && let Some(r) = &reason {
+    if paused
+        && fresh
+        && let Some(r) = &reason
+    {
         let _ = hub.log().append(&format!("disk guard: {r}"));
         hub.audit("host", "disk_pause", json!({"free_bytes": free}));
     }

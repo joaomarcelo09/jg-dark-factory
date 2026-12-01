@@ -13,5 +13,6 @@ pub mod roles;
 pub mod settings;
 pub mod spec;
 pub mod status;
+pub mod tasks;
 
 pub use roles::{HarnessId, Role, RoleSetting, RolesConfig};
