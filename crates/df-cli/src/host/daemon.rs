@@ -385,13 +385,13 @@ fn spawn_monitors(
                 last_login = Instant::now();
                 let avail = harness::all();
                 let home = harness::user_home();
-                for h in login_sync.tick(&avail, &home, &lab.run().join("login")) {
-                    hub.audit(
-                        "host",
-                        "login_synced",
-                        json!({"harness": h.as_str(), "direction": "host_to_lab"}),
-                    );
-                }
+                login_sync.tick_all(
+                    &avail,
+                    &home,
+                    &lab.run().join("login"),
+                    &lab.homes(),
+                    &mut |detail| hub.audit("host", "login_synced", detail),
+                );
             }
             crate::host::project::maybe_daily_summary(&lab);
         }
