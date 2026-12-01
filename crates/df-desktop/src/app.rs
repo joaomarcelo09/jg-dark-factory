@@ -552,10 +552,9 @@ impl App {
             LabState::Running => theme::Tone::Ok,
             LabState::Stopped => theme::Tone::Muted,
             LabState::Killed => theme::Tone::Danger,
-            LabState::Starting
-            | LabState::Stopping
-            | LabState::Paused
-            | LabState::PausedUntil => theme::Tone::Warning,
+            LabState::Starting | LabState::Stopping | LabState::Paused | LabState::PausedUntil => {
+                theme::Tone::Warning
+            }
         };
         RunStatus { label, tone }
     }
@@ -580,8 +579,8 @@ impl App {
         .align_y(Alignment::Center);
 
         let stopped = matches!(self.status.state, LabState::Stopped);
-        let controls_locked = self.busy
-            || matches!(self.status.state, LabState::Starting | LabState::Stopping);
+        let controls_locked =
+            self.busy || matches!(self.status.state, LabState::Starting | LabState::Stopping);
         let start = button(text("Start").size(13))
             .padding([4.0, 12.0])
             .on_press_maybe((!controls_locked && stopped).then_some(Message::Start))
@@ -2206,10 +2205,8 @@ impl App {
         let t = self.tokens();
         let variant = m.variant();
         let is_system = variant == chat::Variant::System;
-        let settings = markdown::Settings::with_text_size(
-            15,
-            markdown::Style::from(&self.resolved_theme()),
-        );
+        let settings =
+            markdown::Settings::with_text_size(15, markdown::Style::from(&self.resolved_theme()));
         let folded = !is_system && m.is_folded(self.appearance.fold_lines);
         let items: Vec<&markdown::Item> = if folded {
             let mut lines = 0;
