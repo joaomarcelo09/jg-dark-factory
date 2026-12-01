@@ -82,7 +82,8 @@ fn build_config(
     }
     let _ = std::fs::create_dir_all(lab.specs());
     let _ = std::fs::create_dir_all(lab.root().join("specs"));
-    binds.push(Bind::ro(lab.specs(), "/lab/specs"));
+    move_old_drafts(lab);
+    binds.push(Bind::ro(lab.specs(), df_core::paths::inside::SPECS));
     Ok(ContainerConfig {
         lab: lab.name.clone(),
         lab_root: lab.root(),
@@ -106,6 +107,22 @@ fn build_config(
         hostname: format!("lab-{}", lab.name),
         cgroup,
     })
+}
+
+/// Drafts written while `/lab/specs` was not mounted landed in `root/specs`, under the mount
+/// point: move them to the drafts folder, where they stay visible and writable.
+fn move_old_drafts(lab: &LabPaths) {
+    let drafts = lab.spec_drafts();
+    let _ = std::fs::create_dir_all(&drafts);
+    let Ok(entries) = std::fs::read_dir(lab.root().join("specs")) else {
+        return;
+    };
+    for e in entries.flatten() {
+        let to = drafts.join(e.file_name());
+        if e.file_type().is_ok_and(|t| t.is_file()) && !to.exists() {
+            let _ = std::fs::rename(e.path(), to);
+        }
+    }
 }
 
 /// Runs the lab until it is stopped. Returns the process exit code.

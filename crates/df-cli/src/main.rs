@@ -180,6 +180,32 @@ fn host_init_socket(state: &StatePaths, lab: &str) {
     }
 }
 
+/// Lints a spec file; a bare name is looked up in `drafts` when given.
+fn spec_lint(file: &std::path::Path, drafts: Option<&str>) -> Result<ExitCode, String> {
+    let file = match drafts {
+        Some(d) if file.components().count() == 1 && !file.exists() => {
+            std::path::Path::new(d).join(file)
+        }
+        _ => file.to_path_buf(),
+    };
+    let text = std::fs::read_to_string(&file)
+        .map_err(|e| format!("cannot read {}: {e}", file.display()))?;
+    let problems = df_core::spec::lint(&text);
+    if problems.is_empty() {
+        println!(
+            "{}: ok (sha256 {})",
+            file.display(),
+            df_core::spec::hash(&text)
+        );
+        Ok(ExitCode::SUCCESS)
+    } else {
+        for p in &problems {
+            eprintln!("{}:{p}", file.display());
+        }
+        Ok(ExitCode::from(1))
+    }
+}
+
 fn run(cli: Cli) -> Result<ExitCode, String> {
     let inside = inner::inside_container();
     let state = StatePaths::new(df_core::paths::state_dir(cli.state_dir.as_deref()));
@@ -290,6 +316,10 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
                 reason,
             })?;
         }
+        // Inside the lab a bare file name is a draft in /lab/spec-drafts.
+        Cmd::Spec(SpecCmd::Lint { file }) if inside => {
+            return spec_lint(&file, Some(df_core::paths::inside::SPEC_DRAFTS));
+        }
         _ if inside => return Err("this command runs on the host, not inside the lab".into()),
         Cmd::Lab(c) => return host::lab_cmd(&state, &cli.lab, c),
         Cmd::Models { harness, refresh } => {
@@ -339,23 +369,7 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
             let a = host::watchdog::check(&state, &labp, false)?;
             println!("{}", serde_json::to_string(&a).unwrap());
         }
-        Cmd::Spec(SpecCmd::Lint { file }) => {
-            let text = std::fs::read_to_string(&file)
-                .map_err(|e| format!("cannot read {}: {e}", file.display()))?;
-            let problems = df_core::spec::lint(&text);
-            if problems.is_empty() {
-                println!(
-                    "{}: ok (sha256 {})",
-                    file.display(),
-                    df_core::spec::hash(&text)
-                );
-            } else {
-                for p in &problems {
-                    eprintln!("{}:{p}", file.display());
-                }
-                return Ok(ExitCode::from(1));
-            }
-        }
+        Cmd::Spec(SpecCmd::Lint { file }) => return spec_lint(&file, None),
         Cmd::Audit(AuditCmd::Verify) => match df_core::audit::AuditLog::new(labp.audit())
             .verify()
             .map_err(|e| e.to_string())?

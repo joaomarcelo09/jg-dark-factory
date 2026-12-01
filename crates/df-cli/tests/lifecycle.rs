@@ -25,7 +25,33 @@ fn init_log(lab: &Lab) -> String {
 #[test]
 fn stop_keeps_the_lab() {
     let lab = Lab::new("stop_keeps");
+    // A draft left where /lab/specs used to be writable moves to the drafts folder.
+    std::fs::create_dir_all(lab.paths.root().join("specs")).unwrap();
+    std::fs::write(lab.paths.root().join("specs/old.md"), "old draft").unwrap();
     lab.start();
+    // Frozen specs are visible, read-only, at /lab/specs; drafts are writable beside them.
+    std::fs::write(lab.paths.specs().join("frozen.md"), "frozen").unwrap();
+    let (out, err, code) = lab.inside(
+        "orchestrator",
+        "cat /lab/specs/frozen.md; touch /lab/specs/x 2>/dev/null && echo WRITABLE; \
+         cat /lab/spec-drafts/old.md; printf '# T\\n' > /lab/spec-drafts/new.md && echo DRAFTED",
+    );
+    assert_eq!(code, Some(0), "{err}");
+    assert!(
+        out.contains("frozen")
+            && !out.contains("WRITABLE")
+            && out.contains("old draft")
+            && out.contains("DRAFTED"),
+        "{out} {err}"
+    );
+    assert!(lab.paths.spec_drafts().join("new.md").exists());
+    // Specs lint inside the lab, a bare name being a draft.
+    let (_, err, code) = lab.inside("orchestrator", "dark-factory spec lint new.md");
+    assert_eq!(code, Some(1), "{err}");
+    assert!(
+        err.contains("/lab/spec-drafts/new.md") && err.contains("Goal"),
+        "{err}"
+    );
     // The lab's own resolver files are what the container sees, even when the host's
     // /etc/resolv.conf is a symlink into /run (systemd-resolved).
     let (out, err, code) = lab.inside("orchestrator", "cat /etc/resolv.conf");

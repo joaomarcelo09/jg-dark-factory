@@ -425,6 +425,13 @@ pub fn run(cfg: &ContainerConfig) -> i32 {
     }
 }
 
+/// Binds in mount order: a bind inside another one's target (`/lab/specs` in `/lab`) is mounted
+/// after it, so the outer bind does not cover it. Otherwise the given order is kept.
+fn mount_order(mut binds: Vec<Bind>) -> Vec<Bind> {
+    binds.sort_by_key(|b| b.target.components().count());
+    binds
+}
+
 fn run_inner(cfg: &ContainerConfig) -> Result<i32, SetupError> {
     // SAFETY: prctl with integer arguments.
     sys(
@@ -441,13 +448,13 @@ fn run_inner(cfg: &ContainerConfig) -> Result<i32, SetupError> {
             fs::write(cg.join("cgroup.procs"), std::process::id().to_string()),
         )?;
     }
-    let mut pinned = Vec::new();
-    for b in &cfg.binds {
-        pinned.push(pin(b)?);
-    }
-    let lab_bind = Bind::rw(&cfg.lab_root, "/lab");
-    pinned.push(pin(&lab_bind)?);
-    pinned.push(pin(&Bind::rw(&cfg.socket_dir, "/run/df"))?);
+    let mut binds: Vec<Bind> = cfg.binds.clone();
+    binds.push(Bind::rw(&cfg.lab_root, "/lab"));
+    binds.push(Bind::rw(&cfg.socket_dir, "/run/df"));
+    let pinned = mount_order(binds)
+        .iter()
+        .map(pin)
+        .collect::<Result<Vec<_>, _>>()?;
 
     let uid = nix::unistd::getuid().as_raw();
     let gid = nix::unistd::getgid().as_raw();
@@ -555,5 +562,29 @@ mod resolve_tests {
             resolve_in_root(root, &root.join("etc/plain")),
             root.join("etc/plain")
         );
+    }
+}
+
+#[cfg(test)]
+mod mount_order_tests {
+    use super::mount_order;
+    use crate::config::Bind;
+
+    #[test]
+    fn nested_binds_mount_after_their_parent() {
+        let binds = vec![
+            Bind::ro("/state/specs", "/lab/specs"),
+            Bind::ro("/usr", "/usr"),
+            Bind::ro("/etc/hosts.lab", "/etc/hosts"),
+            Bind::ro("/etc", "/etc"),
+            Bind::rw("/state/root", "/lab"),
+        ];
+        let order: Vec<String> = mount_order(binds)
+            .iter()
+            .map(|b| b.target.display().to_string())
+            .collect();
+        let at = |t: &str| order.iter().position(|o| o == t).unwrap();
+        assert!(at("/lab") < at("/lab/specs"), "{order:?}");
+        assert!(at("/etc") < at("/etc/hosts"), "{order:?}");
     }
 }

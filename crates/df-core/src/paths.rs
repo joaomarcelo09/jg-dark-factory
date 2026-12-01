@@ -42,6 +42,10 @@ pub mod inside {
     /// The broker's host-owned mirrors, read-only: the merged integration branch reaches the
     /// agents' clones from here (the lab cannot fetch from GitHub).
     pub const MIRRORS: &str = "/opt/df/mirrors";
+    /// Frozen specs, read-only, named by their SHA-256.
+    pub const SPECS: &str = "/lab/specs";
+    /// Spec drafts the Orchestrator writes before registering them.
+    pub const SPEC_DRAFTS: &str = "/lab/spec-drafts";
     pub const PROXY_ADDR: &str = "127.0.0.1:3128";
 }
 
@@ -141,6 +145,10 @@ impl LabPaths {
     pub fn root(&self) -> PathBuf {
         self.dir.join("root")
     }
+    /// Spec drafts: writable inside the lab at `/lab/spec-drafts`.
+    pub fn spec_drafts(&self) -> PathBuf {
+        self.root().join("spec-drafts")
+    }
     pub fn projects(&self) -> PathBuf {
         self.root().join("projects")
     }
@@ -176,6 +184,7 @@ impl LabPaths {
             self.root().join("memory"),
             self.root().join("state"),
             self.specs(),
+            self.spec_drafts(),
             self.mail(),
         ]
     }

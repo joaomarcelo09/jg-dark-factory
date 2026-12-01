@@ -131,6 +131,10 @@ pub fn commands_in(text: &str) -> Vec<String> {
     span.captures_iter(text)
         .map(|c| c[1].trim().to_string())
         .filter(|code| {
+            // `! cmd` passes when cmd fails: the command is what follows the `!`.
+            let code = code
+                .strip_prefix('!')
+                .map_or(code.as_str(), str::trim_start);
             let mut words = code.split_whitespace();
             let Some(first) = words.next() else {
                 return false;
@@ -280,6 +284,19 @@ mod tests {
         assert_eq!(problems.len(), 1, "{problems:?}");
         assert!(problems[0].message.contains("no runnable command"));
         assert_eq!(problems[0].line, 13);
+    }
+
+    #[test]
+    fn spec_accepts_a_negated_command() {
+        for code in ["`! grep -q TODO src/lib.rs`", "`!grep -q TODO src/lib.rs`"] {
+            let text = GOOD.replace("`cargo build --locked`", code);
+            assert_eq!(lint(&text), Vec::<LintProblem>::new(), "{code}");
+        }
+        // A bare `!` or a negated placeholder is still no command.
+        for code in ["`!`", "`! <agent>`"] {
+            let text = GOOD.replace("`cargo build --locked`", code);
+            assert_eq!(lint(&text).len(), 1, "{code} accepted as a command");
+        }
     }
 
     #[test]
