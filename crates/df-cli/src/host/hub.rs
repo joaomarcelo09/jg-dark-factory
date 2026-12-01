@@ -295,6 +295,19 @@ impl Hub {
                     "broker",
                     json!({"request": request, "ok": reply.ok}),
                 );
+                if reply.ok
+                    && let df_hub::broker::BrokerRequest::Sync { project } = &request
+                {
+                    return match self.sync_clone(project) {
+                        Ok(_) => HubReply::ok(json!(format!(
+                            "{}\nclone-synced: yes (origin/{} in /lab/projects/{project}/repo)",
+                            reply.output, settings.broker.integration_branch
+                        ))),
+                        Err(e) => {
+                            HubReply::err(format!("{}\nclone-synced: no ({e})", reply.output))
+                        }
+                    };
+                }
                 if reply.ok {
                     if let df_hub::broker::BrokerRequest::PrMerge { project, pr } = &request {
                         let mut b = Board::load(&self.lab.board()).unwrap_or_default();
@@ -313,7 +326,7 @@ impl Hub {
                             self.cleanup_merged(project, branch.trim());
                         }
                         if reply.output.contains("mirror-synced: yes") {
-                            self.sync_clone(project);
+                            let _ = self.sync_clone(project);
                         }
                     }
                     HubReply::ok(json!(reply.output))
@@ -498,7 +511,7 @@ impl Hub {
 
     /// Brings the merged integration branch into the agents' clone, through the init (the host
     /// never runs git in the agents' repositories), so the next task starts from it.
-    pub fn sync_clone(&self, project: &str) {
+    pub fn sync_clone(&self, project: &str) -> Result<(), String> {
         let req = df_init::proto::InitRequest::ProjectSync {
             project: project.into(),
         };
@@ -513,6 +526,13 @@ impl Hub {
             "clone_synced",
             json!({"project": project, "ok": ok, "detail": detail}),
         );
+        if ok {
+            Ok(())
+        } else {
+            Err(detail
+                .as_str()
+                .map_or_else(|| detail.to_string(), str::to_string))
+        }
     }
 
     /// Serves the hub socket until the process ends.

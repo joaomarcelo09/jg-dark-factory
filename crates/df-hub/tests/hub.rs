@@ -319,6 +319,18 @@ impl Runner for FakeRunner {
     fn run(&self, _cwd: &Path, program: &str, args: &[String]) -> Result<String, String> {
         let line = format!("{program} {}", args.join(" "));
         self.0.lock().unwrap().push(line.clone());
+        if line.contains(" rev-parse ") {
+            return Ok("abc1234\n".into());
+        }
+        if line.contains("mergeable") {
+            return Ok(serde_json::json!({
+                "state": "OPEN", "title": "Add parser", "headRefName": "feat/parser",
+                "baseRefName": "develop", "mergeable": "MERGEABLE",
+                "url": "https://github.com/acme/toy/pull/12",
+                "statusCheckRollup": [{"name": "check", "status": "IN_PROGRESS", "conclusion": ""}]
+            })
+            .to_string());
+        }
         if line.contains("statusCheckRollup") {
             // PR 14 is red, every other PR green.
             let failed = line.contains(" 14 ");
@@ -438,6 +450,76 @@ fn broker_pushes_from_a_host_mirror_and_only_merges_into_develop() {
         branch: "x".into(),
     });
     assert!(!r.ok);
+}
+
+#[test]
+fn broker_syncs_the_integration_branch_and_reports_a_pr() {
+    let dir = tempfile::tempdir().unwrap();
+    let runner = FakeRunner(Mutex::new(vec![]));
+    let b = Broker {
+        projects_dir: dir.path().join("projects"),
+        mirrors_dir: dir.path().join("broker"),
+        repos: BTreeMap::from([("toy".to_string(), "acme/toy".to_string())]),
+        state_file: dir.path().join("pushes.json"),
+        daily_push_cap: 2,
+        integration_branch: "develop".into(),
+        runner: &runner,
+    };
+    let r = b.handle(&BrokerRequest::Sync {
+        project: "toy".into(),
+    });
+    assert!(r.ok, "{}", r.output);
+    assert_eq!(r.output, "mirror-synced: yes (develop at abc1234)");
+    let calls = runner.0.lock().unwrap().clone();
+    let fetch = calls.iter().find(|c| c.contains(" fetch ")).unwrap();
+    assert!(
+        fetch.contains("core.hooksPath=/dev/null")
+            && fetch.contains("https://github.com/acme/toy.git")
+            && fetch.contains("+refs/heads/develop:refs/heads/develop")
+            && fetch.contains("broker/toy.git"),
+        "{fetch}"
+    );
+    // Only the integration branch, only from the registered repository.
+    assert!(
+        !b.handle(&BrokerRequest::Sync {
+            project: "ghost".into()
+        })
+        .ok
+    );
+    let r = b.handle(&BrokerRequest::PrStatus {
+        project: "toy".into(),
+        pr: 12,
+    });
+    assert!(r.ok, "{}", r.output);
+    for want in [
+        "pr: #12 Add parser",
+        "state: OPEN",
+        "branch: feat/parser -> develop",
+        "mergeable: MERGEABLE",
+        "ci: pending",
+    ] {
+        assert!(r.output.contains(want), "{want}: {}", r.output);
+    }
+    // The wire names the Coordinator's CLI sends.
+    let v: BrokerRequest = serde_json::from_value(
+        serde_json::json!({"action": "pr-status", "project": "toy", "pr": 3}),
+    )
+    .unwrap();
+    assert_eq!(
+        v,
+        BrokerRequest::PrStatus {
+            project: "toy".into(),
+            pr: 3
+        }
+    );
+    let v: BrokerRequest =
+        serde_json::from_value(serde_json::json!({"action": "sync", "project": "toy"})).unwrap();
+    assert_eq!(
+        v,
+        BrokerRequest::Sync {
+            project: "toy".into()
+        }
+    );
 }
 
 // ---------------------------------------------------------------- mail

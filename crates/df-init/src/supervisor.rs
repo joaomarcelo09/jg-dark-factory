@@ -350,6 +350,11 @@ impl Supervisor {
         if role == Role::Coordinator && project.is_none() {
             return Err("a Coordinator needs --project".into());
         }
+        if role == Role::Coordinator
+            && let Some(p) = &project
+        {
+            self.sync_project(p);
+        }
         let cwd = match (&project, &req.worktree) {
             (Some(p), Some(w)) => {
                 if !df_core::paths::valid_name(w) {
@@ -2004,6 +2009,40 @@ impl Supervisor {
         drop(st);
         self.publish();
         Ok(())
+    }
+
+    /// Brings the project's integration branch from GitHub into its clone, in the background, so
+    /// a new Coordinator plans on current code: merges made outside the lab reach it too.
+    fn sync_project(self: &Arc<Self>, project: &str) {
+        if !self
+            .paths
+            .lab
+            .join("projects")
+            .join(project)
+            .join("repo/.git")
+            .exists()
+        {
+            return;
+        }
+        let sup = Arc::clone(self);
+        let project = project.to_string();
+        thread::spawn(move || {
+            let r = hub(
+                &sup.paths,
+                &HubRequest::Broker {
+                    request: df_hub::broker::BrokerRequest::Sync {
+                        project: project.clone(),
+                    },
+                    agent: "df-init".into(),
+                },
+            );
+            let outcome = if r.ok {
+                "synced".to_string()
+            } else {
+                format!("not synced: {}", r.error.unwrap_or_default())
+            };
+            let _ = sup.log.append(&format!("{project}: clone {outcome}"));
+        });
     }
 
     /// Stops every running agent of a project on `by`'s request. Returns their names.

@@ -238,6 +238,8 @@ pub fn broker(cmd: crate::BrokerCmd) -> Result<(), String> {
         Merge { project, pr } => json!({"action": "pr-merge", "project": project, "pr": pr}),
         CiStatus { project, pr } => json!({"action": "ci-status", "project": project, "pr": pr}),
         CiLogs { project, pr } => json!({"action": "ci-logs", "project": project, "pr": pr}),
+        PrStatus { project, pr } => json!({"action": "pr-status", "project": project, "pr": pr}),
+        Sync { project } => json!({"action": "sync", "project": project}),
         CiFail { project, pr, run } => {
             let run: Value = serde_json::from_str(&read_arg(&run)?)
                 .map_err(|e| format!("--run is not a CI run JSON: {e}"))?;
