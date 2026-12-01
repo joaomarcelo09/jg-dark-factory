@@ -45,7 +45,8 @@ impl Lab {
         .unwrap();
         let state = StatePaths::new(root.path().join("state"));
         std::fs::create_dir_all(&state.root).unwrap();
-        // Fast supervision for tests.
+        // Fast supervision for tests. The file keeps the deprecated `max_agents`, which the
+        // slot ignores any more, so existing lab.toml files are proven to keep loading.
         std::fs::write(state.lab_toml(), "[sessions]\nhang_secs = 4\nbackoff_initial_secs = 1\nbackoff_cap_secs = 4\nstop_turn_timeout_secs = 10\nstop_grace_secs = 2\n[limits]\nmax_agents = 6\nmin_free_gib = 1\n").unwrap();
         setup(&state);
         let name = format!(

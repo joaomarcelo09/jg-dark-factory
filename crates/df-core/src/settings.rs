@@ -11,7 +11,9 @@ use crate::fsutil;
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Limits {
-    /// Maximum agents running at once (the slot limit).
+    /// Deprecated and ignored: the slot is a per-kind FIFO queue now (one worker, one
+    /// coordinator, and the orchestrator never waits). Parsing is kept so existing
+    /// `lab.toml` files still load.
     pub max_agents: u32,
     /// CPU limit for the whole lab, in percent of one core (`cpu.max`).
     pub cpu_percent: u32,

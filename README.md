@@ -64,6 +64,9 @@ dark-factory mail send "Please start on widgets."
   every agent start.
 - `~/.local/state/dark-factory/lab.toml`: limits, session supervision, CI limits, broker,
   egress registries, watchdog and usage windows. Defaults live in `df-core::settings`.
+  The agent slot is a FIFO queue per kind: one worker and one coordinator run at a time,
+  extra starts wait in line (shown as `queued #N`), and the orchestrator never waits;
+  `limits.max_agents` is deprecated and ignored.
 - `~/.local/state/dark-factory/profile/`: an edited copy of the lab profile (`profile/` and
   `skills/` in this repository). It is used instead of the built-in one.
 

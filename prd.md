@@ -105,8 +105,9 @@ The repository `jg-dark-factory` is a Rust workspace with these parts:
    - user mail: messages between the user (desktop) and the Orchestrator;
    - the GitHub broker, the only path to git push, pull requests, merges and CI logs, with a
      per-day push cap; tokens stay on the host;
-   - the agent slot limit and the usage meter: `df-init` asks the host before starting an agent,
-     and the host refuses while the lab is paused or at its limit;
+   - the agent slot and the usage meter: `df-init` asks the host before starting an agent;
+     the host refuses while the lab is paused, and queues the ask when the slot is taken
+     (one worker and one coordinator run at a time, FIFO; the orchestrator never waits);
    - the egress proxy, the watchdog, the audit log and the kill switch.
 4. **CLI** (`dark-factory`):
    - On the host: `lab create|start|stop|status|destroy`, `mail`, `models <harness>`, `usage`,
@@ -341,7 +342,7 @@ The repository `jg-dark-factory` is a Rust workspace with these parts:
 - A killed lab leaves no blocker: after `kill -9` of the host service, `df-init` and every agent, the next `dark-factory lab start` starts normally. `cargo test -p df-sandbox --test recovery` covers leftover runtime state (init state, cgroup, sockets) whose owner is dead, which is reclaimed. A live init, a socket with a listener, a non-socket file and an unreadable state file are all refused, and no lab file is ever deleted by start.
 - Stop stops every agent and keeps the lab: `dark-factory lab stop` ends with status `stopped` and no error; afterwards no agent or `df-init` process is left (`pgrep -f df-init` finds nothing), and the next `lab start` resumes the Orchestrator and every Coordinator that was running, on their saved sessions: `cargo test -p df-cli stop_keeps_the_lab`.
 - Coordinators run their team inside the container: a Coordinator starts a coder on a chosen harness and model with `dark-factory team start`, sends it a message, reads its result and stops it, with no host action other than the slot check; `team status` shows it at each step: `cargo test -p df-cli team_commands` and `scripts/live-team.sh`.
-- The host still holds the limits: `team start` is refused while the lab is paused (by the user or for low disk), beyond the agent slot limit, or after the kill switch, with the reason: `cargo test -p df-cli team_start_limits`.
+- The host still holds the limits: `team start` is refused while the lab is paused (by the user or for low disk) or after the kill switch, with the reason, and otherwise waits in the slot queue behind the running worker or coordinator: `cargo test -p df-cli team_start_limits`.
 - Agents outlive their Coordinator: killing a Coordinator leaves its workers running, and the restarted Coordinator (same session) sees them in `team status` and receives their results: `cargo test -p df-cli workers_survive_coordinator_restart`.
 - Every agent can see every project, and starts where its Coordinator points it: a worker started with `--project p --worktree w` runs with its working directory in that worktree and can read other projects under `/lab/projects`: `cargo test -p df-sandbox --test shared_lab`.
 - Each agent has its own durable home: `/lab/home/<agent>` holds its session store and links its harness login read-only, and it survives Stop and a crash: `cargo test -p df-sandbox --test agent_home`.

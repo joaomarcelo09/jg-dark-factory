@@ -4,7 +4,7 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use df_core::paths::StatePaths;
-use df_core::status::{LabState, LabStatus};
+use df_core::status::{AgentState, AgentStatus, LabState, LabStatus};
 use df_hub::proto::HubRequest;
 
 use crate::host::daemon::{companion, running_daemon};
@@ -183,6 +183,15 @@ pub fn status(state: &StatePaths, lab_name: &str) -> LabStatus {
     st
 }
 
+/// The state column of `render_status`: while the agent waits for a slot it is `queued #N`,
+/// not a plain `Starting` (a stale position never labels a running agent).
+pub fn state_label(a: &AgentStatus) -> String {
+    match (a.state, a.queued_position) {
+        (AgentState::Starting, Some(position)) => format!("queued #{position}"),
+        _ => format!("{:?}", a.state),
+    }
+}
+
 pub fn render_status(st: &LabStatus) -> String {
     let mut s = format!("lab {}: {:?}", st.lab, st.state).replace("PausedUntil", "paused_until");
     if let Some(u) = &st.paused_until {
@@ -204,7 +213,7 @@ pub fn render_status(st: &LabStatus) -> String {
             a.harness,
             a.model,
             a.pid.map_or("-".into(), |p| p.to_string()),
-            a.state,
+            state_label(a),
             a.turn_started
                 .as_deref()
                 .map(|t| format!(" since {t}"))
@@ -218,4 +227,53 @@ pub fn render_status(st: &LabStatus) -> String {
         s.push_str(&format!("last error: {e}\n"));
     }
     s
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use df_core::roles::{HarnessId, Role};
+
+    fn agent(state: AgentState, queued_position: Option<u32>) -> AgentStatus {
+        AgentStatus {
+            name: "coder-1".into(),
+            role: Role::Coder,
+            team: None,
+            project: None,
+            harness: HarnessId::Agy,
+            model: "gemini-3.8-flash-low".into(),
+            effort: None,
+            pid: None,
+            state,
+            queued_position,
+            session_id: None,
+            turn_started: None,
+            last_event: None,
+            restarts: 0,
+            started_by: None,
+            cwd: None,
+            warnings: vec![],
+        }
+    }
+
+    #[test]
+    fn a_queued_agent_shows_its_place_instead_of_starting() {
+        assert_eq!(
+            state_label(&agent(AgentState::Starting, Some(1))),
+            "queued #1"
+        );
+        assert_eq!(
+            state_label(&agent(AgentState::Starting, Some(3))),
+            "queued #3"
+        );
+    }
+
+    #[test]
+    fn plain_states_are_unchanged() {
+        assert_eq!(state_label(&agent(AgentState::Starting, None)), "Starting");
+        assert_eq!(state_label(&agent(AgentState::Idle, None)), "Idle");
+        // A stale position never labels a running or stopped agent.
+        assert_eq!(state_label(&agent(AgentState::Working, Some(2))), "Working");
+        assert_eq!(state_label(&agent(AgentState::Stopped, Some(2))), "Stopped");
+    }
 }

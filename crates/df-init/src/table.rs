@@ -32,6 +32,9 @@ pub struct AgentRecord {
     pub created: String,
     #[serde(default)]
     pub pid: Option<i32>,
+    /// Set while the agent waits in the hub's slot queue: its 1-based place.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queued_position: Option<u32>,
     #[serde(default)]
     pub turn_started: Option<String>,
     #[serde(default)]
@@ -58,6 +61,7 @@ impl AgentRecord {
             effort: self.effort.clone(),
             pid: self.pid,
             state: self.state,
+            queued_position: self.queued_position,
             session_id: self.session_id.clone(),
             turn_started: self.turn_started.clone(),
             last_event: self.last_event.clone(),

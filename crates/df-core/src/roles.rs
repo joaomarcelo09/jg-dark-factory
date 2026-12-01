@@ -60,6 +60,26 @@ impl Role {
     }
 }
 
+/// What the agent slot counts separately: the lab runs one worker and one coordinator at a
+/// time, and the orchestrator never waits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SlotKind {
+    Worker,
+    Coordinator,
+    Orchestrator,
+}
+
+impl SlotKind {
+    pub fn of(role: Role) -> SlotKind {
+        match role {
+            Role::Orchestrator => SlotKind::Orchestrator,
+            Role::Coordinator => SlotKind::Coordinator,
+            _ => SlotKind::Worker,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MemoryAccess {
     WholeLab,

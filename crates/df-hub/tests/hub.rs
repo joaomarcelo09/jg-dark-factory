@@ -3,12 +3,13 @@ use std::path::Path;
 use std::sync::Mutex;
 
 use chrono::{Duration, TimeZone, Utc};
-use df_core::roles::{HarnessId, Role};
+use df_core::roles::{HarnessId, Role, SlotKind};
 use df_core::settings::{Usage as UsageSettings, Watchdog as WatchdogSettings};
 use df_hub::broker::{Broker, BrokerRequest, Runner};
 use df_hub::ci::{CiRun, CiTracker, Verdict, fingerprint};
 use df_hub::control::{Control, SlotAnswer};
 use df_hub::mail::{Kind, Mail};
+use df_hub::proto::HubRequest;
 use df_hub::usage::{UsageMeter, UsageRecord};
 use df_hub::watchdog::{Action, Inputs, WatchdogState, decide};
 
@@ -175,15 +176,28 @@ fn ci_same_problem_limit_backstop_stops_churn_and_zero_turns_it_off() {
 
 // ---------------------------------------------------------------- control
 
+fn t(secs: u32) -> chrono::DateTime<Utc> {
+    Utc.with_ymd_and_hms(2026, 11, 30, 12, 0, 0).unwrap() + Duration::seconds(secs as i64)
+}
+
+fn ask(
+    c: &mut Control,
+    agent: &str,
+    kind: SlotKind,
+    running: u32,
+    now: chrono::DateTime<Utc>,
+) -> SlotAnswer {
+    c.slot(agent, "claude-code", kind, running, now)
+}
+
 #[test]
-fn control_slot_refuses_with_reasons() {
-    let now = Utc.with_ymd_and_hms(2026, 11, 30, 12, 0, 0).unwrap();
+fn control_slot_refuses_with_reasons_and_never_queues() {
+    let now = t(0);
     let mut c = Control::default();
-    assert_eq!(c.slot("claude-code", 0, 2, now), SlotAnswer::Granted);
-    match c.slot("claude-code", 2, 2, now) {
-        SlotAnswer::Refused { reason } => assert!(reason.contains("slot limit"), "{reason}"),
-        a => panic!("{a:?}"),
-    }
+    assert_eq!(
+        ask(&mut c, "coder-1", SlotKind::Worker, 0, now),
+        SlotAnswer::Granted
+    );
     // A pause tied to a harness only blocks that harness.
     let until = now + Duration::hours(2);
     c.pauses.push(df_hub::control::Pause {
@@ -192,18 +206,204 @@ fn control_slot_refuses_with_reasons() {
         until: Some(until),
         harness: Some("claude-code".into()),
     });
-    match c.slot("claude-code", 0, 2, now) {
+    match ask(&mut c, "coder-2", SlotKind::Worker, 0, now) {
         SlotAnswer::Refused { reason } => assert!(reason.contains("paused until"), "{reason}"),
         a => panic!("{a:?}"),
     }
-    assert_eq!(c.slot("opencode", 0, 2, now), SlotAnswer::Granted);
+    assert_eq!(c.worker_queue.len(), 0, "a refused ask never queues");
     assert_eq!(
-        c.slot("claude-code", 0, 2, until + Duration::seconds(1)),
+        c.slot("coder-3", "opencode", SlotKind::Worker, 0, now),
+        SlotAnswer::Granted
+    );
+    assert_eq!(
+        c.slot(
+            "coder-4",
+            "claude-code",
+            SlotKind::Worker,
+            0,
+            until + Duration::seconds(1)
+        ),
         SlotAnswer::Granted
     );
     c.killed = true;
     assert!(
-        matches!(c.slot("opencode", 0, 2, now), SlotAnswer::Refused { reason } if reason.contains("kill switch"))
+        matches!(ask(&mut c, "coder-5", SlotKind::Worker, 1, now), SlotAnswer::Refused { reason } if reason.contains("kill switch"))
+    );
+    assert!(
+        matches!(c.slot("coordinator-1", "opencode", SlotKind::Coordinator, 1, now), SlotAnswer::Refused { reason } if reason.contains("kill switch"))
+    );
+    assert!(c.worker_queue.is_empty() && c.coordinator_queue.is_empty());
+}
+
+#[test]
+fn control_slot_queues_workers_in_fifo_order_with_positions() {
+    let mut c = Control::default();
+    // While a worker runs, askers join a FIFO queue with 1-based positions.
+    assert_eq!(
+        ask(&mut c, "coder-1", SlotKind::Worker, 1, t(0)),
+        SlotAnswer::Queued { position: 1 }
+    );
+    assert_eq!(
+        ask(&mut c, "coder-2", SlotKind::Worker, 1, t(5)),
+        SlotAnswer::Queued { position: 2 }
+    );
+    assert_eq!(
+        ask(&mut c, "coder-3", SlotKind::Worker, 1, t(10)),
+        SlotAnswer::Queued { position: 3 }
+    );
+    // Re-asking keeps the place and never duplicates the entry.
+    assert_eq!(
+        ask(&mut c, "coder-2", SlotKind::Worker, 1, t(20)),
+        SlotAnswer::Queued { position: 2 }
+    );
+    assert_eq!(c.worker_queue.len(), 3);
+    // A back-of-the-line asker is not granted even when the slot is idle: the front goes first.
+    assert_eq!(
+        ask(&mut c, "coder-2", SlotKind::Worker, 0, t(30)),
+        SlotAnswer::Queued { position: 2 }
+    );
+    // The front asker is granted once nothing of its kind runs, and leaves the queue.
+    assert_eq!(
+        ask(&mut c, "coder-1", SlotKind::Worker, 0, t(40)),
+        SlotAnswer::Granted
+    );
+    assert_eq!(
+        ask(&mut c, "coder-2", SlotKind::Worker, 0, t(50)),
+        SlotAnswer::Granted
+    );
+    assert_eq!(
+        ask(&mut c, "coder-3", SlotKind::Worker, 0, t(55)),
+        SlotAnswer::Granted
+    );
+    assert!(c.worker_queue.is_empty());
+}
+
+#[test]
+fn control_slot_drops_stale_queue_entries() {
+    let mut c = Control::default();
+    assert_eq!(
+        ask(&mut c, "coder-1", SlotKind::Worker, 1, t(0)),
+        SlotAnswer::Queued { position: 1 }
+    );
+    assert_eq!(
+        ask(&mut c, "coder-2", SlotKind::Worker, 1, t(30)),
+        SlotAnswer::Queued { position: 2 }
+    );
+    // coder-1 last asked 61 s ago: it is dropped, so the line is never blocked by a dead asker.
+    assert_eq!(
+        ask(&mut c, "coder-2", SlotKind::Worker, 1, t(61)),
+        SlotAnswer::Queued { position: 1 }
+    );
+    assert_eq!(c.worker_queue.len(), 1);
+    // The stale drop applies to the coordinator queue too.
+    assert_eq!(
+        ask(&mut c, "coordinator-1", SlotKind::Coordinator, 1, t(61)),
+        SlotAnswer::Queued { position: 1 }
+    );
+    assert_eq!(
+        ask(&mut c, "coordinator-2", SlotKind::Coordinator, 1, t(130)),
+        SlotAnswer::Queued { position: 1 }
+    );
+    assert_eq!(c.coordinator_queue.len(), 1);
+}
+
+#[test]
+fn control_slot_never_queues_the_orchestrator() {
+    let mut c = Control::default();
+    for running in [0u32, 5] {
+        assert_eq!(
+            c.slot(
+                "orchestrator",
+                "claude-code",
+                SlotKind::Orchestrator,
+                running,
+                t(0)
+            ),
+            SlotAnswer::Granted
+        );
+    }
+    assert!(c.worker_queue.is_empty() && c.coordinator_queue.is_empty());
+}
+
+#[test]
+fn control_slot_keeps_separate_queues_per_kind() {
+    let mut c = Control::default();
+    // A busy coordinator slot queues coordinators, not workers.
+    assert_eq!(
+        ask(&mut c, "coordinator-2", SlotKind::Coordinator, 1, t(0)),
+        SlotAnswer::Queued { position: 1 }
+    );
+    assert_eq!(
+        ask(&mut c, "coder-1", SlotKind::Worker, 1, t(0)),
+        SlotAnswer::Queued { position: 1 }
+    );
+    assert_eq!(c.worker_queue.len(), 1);
+    assert_eq!(c.coordinator_queue.len(), 1);
+    // Each kind is granted on its own: the queued coordinator gets the coordinator slot
+    // while the worker is still waiting behind a running worker.
+    assert_eq!(
+        ask(&mut c, "coordinator-2", SlotKind::Coordinator, 0, t(10)),
+        SlotAnswer::Granted
+    );
+    assert_eq!(
+        ask(&mut c, "coder-1", SlotKind::Worker, 1, t(10)),
+        SlotAnswer::Queued { position: 1 }
+    );
+}
+
+#[test]
+fn control_slot_cancel_removes_a_queued_agent() {
+    let mut c = Control::default();
+    ask(&mut c, "coder-1", SlotKind::Worker, 1, t(0));
+    ask(&mut c, "coder-2", SlotKind::Worker, 1, t(0));
+    ask(&mut c, "coordinator-1", SlotKind::Coordinator, 1, t(0));
+    assert!(c.cancel("coder-1"));
+    assert_eq!(
+        ask(&mut c, "coder-2", SlotKind::Worker, 1, t(10)),
+        SlotAnswer::Queued { position: 1 }
+    );
+    // Cancelling an agent that is not queued is a no-op that reports false.
+    assert!(!c.cancel("coder-1"));
+    assert!(!c.cancel("orchestrator"));
+    assert!(c.cancel("coordinator-1"));
+    assert!(c.worker_queue.len() == 1 && c.coordinator_queue.is_empty());
+}
+
+#[test]
+fn control_and_slot_requests_survive_repeated_polls_and_old_payloads() {
+    // The queue is persisted in control.json, so it survives repeated polls and reloads.
+    let dir = tempfile::tempdir().unwrap();
+    let mut c = Control::default();
+    assert_eq!(
+        ask(&mut c, "coder-1", SlotKind::Worker, 1, t(0)),
+        SlotAnswer::Queued { position: 1 }
+    );
+    c.save(dir.path()).unwrap();
+    let mut c2 = Control::load(dir.path());
+    assert_eq!(
+        ask(&mut c2, "coder-1", SlotKind::Worker, 1, t(30)),
+        SlotAnswer::Queued { position: 1 }
+    );
+    // A slot request from before the role field existed still parses.
+    let old =
+        r#"{"op":"slot","agent":"coder-1","harness":"claude-code","running":3,"worker":true}"#;
+    match serde_json::from_str::<HubRequest>(old).unwrap() {
+        HubRequest::Slot { role, worker, .. } => {
+            assert!(role.is_none() && worker);
+        }
+        r => panic!("{r:?}"),
+    }
+    // A request with a role keeps it, and the answer carries the queue position.
+    let new = r#"{"op":"slot","agent":"coder-1","harness":"claude-code","running":3,"worker":true,"role":"coder"}"#;
+    match serde_json::from_str::<HubRequest>(new).unwrap() {
+        HubRequest::Slot {
+            role: Some(role), ..
+        } => assert_eq!(role, Role::Coder),
+        r => panic!("{r:?}"),
+    }
+    assert_eq!(
+        serde_json::to_value(SlotAnswer::Queued { position: 1 }).unwrap(),
+        serde_json::json!({"answer": "queued", "position": 1})
     );
 }
 
