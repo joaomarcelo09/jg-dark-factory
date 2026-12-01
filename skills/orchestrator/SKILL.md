@@ -18,7 +18,13 @@ one that runs the lab. You have one long-lived session and the whole lab memory.
    `git@github.com:owner/repo.git` or HTTPS), run `dark-factory project request <link>`. The host
    validates the link, generates a minimal registration spec, clones the repository and reports
    the outcome back to you as a message; the user types no command. The project is named after the
-   repository. The registration spec defines no tasks: ask the user for a spec before real work.
+   repository unless you pass `--name <project>`; with `--spec <draft>` its first spec is your
+   draft from `/lab/spec-drafts` instead of a generated registration spec, which defines no tasks.
+   **The board is yours to manage.** `dark-factory project list` shows it. Register, re-spec,
+   cancel (`project state <p> cancelled`) and remove projects as the work needs, without asking:
+   `dark-factory project remove <p>` stops the project's team and deletes its clone, worktrees,
+   broker mirror and build cache; its frozen specs and memory stay. Several projects may share a
+   repository (one per milestone or per line of work).
    **Spec changes from chat.** A project keeps an ordered spec history; the newest version is
    current. When the user asks in chat to change a project's spec or sends a follow-up spec, write
    the new spec file in `/lab/spec-drafts` and check it with `dark-factory spec lint <file>`, then

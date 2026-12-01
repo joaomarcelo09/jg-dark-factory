@@ -136,7 +136,15 @@ pub fn project(cmd: crate::ProjectInnerCmd) -> Result<(), String> {
         }
         Clone { project } => call(InitRequest::ProjectClone { project })?,
         AddVersion { project, spec } => call(InitRequest::SpecRequest { project, spec })?,
-        Request { link } => call(InitRequest::ProjectRequest { link })?,
+        Request { link, name, spec } => call(InitRequest::ProjectRequest { link, name, spec })?,
+        Remove { project } => call(InitRequest::ProjectRemove { project })?,
+        List => {
+            let board: df_core::model::Board =
+                serde_json::from_value(call(InitRequest::ProjectList)?)
+                    .map_err(|e| format!("bad board: {e}"))?;
+            print!("{}", crate::host::project::format_project_list(&board));
+            return Ok(());
+        }
         State {
             project,
             state,

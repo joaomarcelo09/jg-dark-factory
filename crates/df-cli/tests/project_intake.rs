@@ -4,7 +4,8 @@ use std::path::Path;
 use std::process::Command;
 
 use df_cli::host::project::{
-    generate_registration_spec, handle_project_request, parse_repo_link, project_name_from_repo,
+    generate_registration_spec, handle_project_request, handle_project_request_with,
+    parse_repo_link, project_name_from_repo, remove,
 };
 use df_core::model::Board;
 use df_core::paths::LabPaths;
@@ -149,6 +150,8 @@ fn project_request_non_orchestrator_rejected() {
     let sup = df_init::Supervisor::new(paths);
     let req = df_init::proto::InitRequest::ProjectRequest {
         link: "https://github.com/owner/demo".into(),
+        name: None,
+        spec: None,
     };
     let reply = df_init::server::handle(&sup, "coordinator-ghost", req);
     assert!(!reply.ok);
@@ -160,6 +163,8 @@ fn project_request_non_orchestrator_rejected() {
 fn project_request_no_clone_from_field() {
     let init = df_init::proto::InitRequest::ProjectRequest {
         link: "https://github.com/owner/demo".into(),
+        name: None,
+        spec: None,
     };
     let v = serde_json::to_value(&init).unwrap();
     assert_eq!(
@@ -169,11 +174,13 @@ fn project_request_no_clone_from_field() {
     let back: df_init::proto::InitRequest = serde_json::from_value(v).unwrap();
     assert!(matches!(
         back,
-        df_init::proto::InitRequest::ProjectRequest { ref link } if link == "https://github.com/owner/demo"
+        df_init::proto::InitRequest::ProjectRequest { ref link, .. } if link == "https://github.com/owner/demo"
     ));
 
     let hub = df_hub::proto::HubRequest::ProjectRequest {
         link: "https://github.com/owner/demo".into(),
+        name: None,
+        spec: None,
     };
     let v = serde_json::to_value(&hub).unwrap();
     assert_eq!(
@@ -184,15 +191,84 @@ fn project_request_no_clone_from_field() {
     let smuggled = serde_json::json!({"op": "project_request", "link": "l", "clone_from": "/etc"});
     let init_req: df_init::proto::InitRequest = serde_json::from_value(smuggled.clone())
         .expect("deserializing InitRequest::ProjectRequest with ignored field");
-    let df_init::proto::InitRequest::ProjectRequest { link } = init_req else {
+    let df_init::proto::InitRequest::ProjectRequest { link, .. } = init_req else {
         panic!("expected InitRequest::ProjectRequest");
     };
     assert_eq!(link, "l");
 
     let hub_req: df_hub::proto::HubRequest = serde_json::from_value(smuggled)
         .expect("deserializing HubRequest::ProjectRequest with ignored field");
-    let df_hub::proto::HubRequest::ProjectRequest { link } = hub_req else {
+    let df_hub::proto::HubRequest::ProjectRequest { link, .. } = hub_req else {
         panic!("expected HubRequest::ProjectRequest");
     };
     assert_eq!(link, "l");
+}
+
+#[test]
+fn project_request_with_a_name_and_a_spec_draft() {
+    let tmp = tempfile::tempdir().unwrap();
+    let remote = fake_remote(tmp.path());
+    let lab = lab(tmp.path());
+    std::fs::create_dir_all(lab.spec_drafts()).unwrap();
+    let spec = generate_registration_spec("milestone", "owner/demo")
+        .replace("Register", "Build milestone 3 of");
+    std::fs::write(lab.spec_drafts().join("m3.md"), &spec).unwrap();
+    let p = handle_project_request_with(
+        &lab,
+        "https://github.com/owner/demo",
+        Some("demo-m3"),
+        Some("m3.md"),
+        Some(&remote),
+    )
+    .unwrap();
+    assert_eq!(p.name, "demo-m3");
+    assert_eq!(p.spec_sha256, df_core::spec::hash(&spec));
+    assert!(lab.projects().join("demo-m3/repo/.git").exists());
+    // A bad name or a spec outside the drafts is refused, and nothing is registered.
+    for (name, spec) in [(Some("Bad Name"), None), (None, Some("/etc/passwd"))] {
+        let r = handle_project_request_with(
+            &lab,
+            "https://github.com/owner/other",
+            name,
+            spec,
+            Some(&remote),
+        );
+        assert!(r.is_err(), "{name:?} {spec:?}");
+    }
+    assert_eq!(Board::load(&lab.board()).unwrap().projects.len(), 1);
+}
+
+#[test]
+fn removing_a_project_deletes_its_files_and_keeps_its_specs() {
+    let tmp = tempfile::tempdir().unwrap();
+    let remote = fake_remote(tmp.path());
+    let lab = lab(tmp.path());
+    let p = handle_project_request(&lab, "https://github.com/owner/demo", Some(&remote)).unwrap();
+    let mirror = lab.dir.join("broker/demo.git");
+    let cache = lab.cache().join("target/demo/debug");
+    std::fs::create_dir_all(&mirror).unwrap();
+    std::fs::create_dir_all(&cache).unwrap();
+    let removed = remove(&lab, "demo", "orchestrator").unwrap();
+    assert_eq!(
+        removed,
+        [
+            "board entry",
+            "clone and worktrees",
+            "broker mirror",
+            "build cache"
+        ]
+    );
+    assert!(Board::load(&lab.board()).unwrap().get("demo").is_none());
+    assert!(!lab.projects().join("demo").exists() && !mirror.exists());
+    assert!(!lab.cache().join("target/demo").exists());
+    assert!(lab.specs().join(format!("{}.md", p.spec_sha256)).exists());
+    // Gone is gone; a bad name never reaches a path.
+    assert!(
+        remove(&lab, "demo", "orchestrator")
+            .unwrap_err()
+            .contains("no project")
+    );
+    assert!(remove(&lab, "../x", "orchestrator").is_err());
+    // The name is free again.
+    assert!(handle_project_request(&lab, "https://github.com/owner/demo", Some(&remote)).is_ok());
 }

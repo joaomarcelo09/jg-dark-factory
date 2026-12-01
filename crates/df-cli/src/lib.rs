@@ -63,7 +63,13 @@ pub enum ProjectInnerCmd {
     },
     Request {
         link: String,
+        name: Option<String>,
+        spec: Option<String>,
     },
+    Remove {
+        project: String,
+    },
+    List,
     AddVersion {
         project: String,
         spec: String,

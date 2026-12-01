@@ -95,7 +95,18 @@ pub enum HubRequest {
     /// Registers and clones a project from a repository link (the user's chat intake).
     ProjectRequest {
         link: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        spec: Option<String>,
     },
+    /// Drops a project from the board and deletes its files (its team is already stopped).
+    ProjectRemove {
+        actor: String,
+        project: String,
+    },
+    /// The board.
+    ProjectList,
     Roles,
     Settings,
     Status,
