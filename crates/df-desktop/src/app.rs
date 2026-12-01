@@ -5,21 +5,26 @@ use std::time::Duration;
 use chrono::Local;
 use df_core::roles::{HarnessId, Role};
 use df_core::settings::{Appearance, ThemeChoice};
-use df_core::status::{AgentState, LabState, LabStatus};
+use df_core::status::{AgentState, AgentStatus, LabState, LabStatus};
+use iced::theme::Base as _;
 use iced::widget::{
-    Space, button, column, container, markdown, pick_list, row, rule, scrollable, text,
+    Space, button, column, container, markdown, pick_list, responsive, row, rule, scrollable, text,
     text_editor, text_input,
 };
-use iced::{Alignment, Element, Font, Length, Subscription, Task, Theme};
+use iced::{
+    Alignment, Background, Border, Element, Font, Length, Padding, Size, Subscription, Task, Theme,
+};
 
-use crate::chat::{self, Chat, Row as ChatRow, Side};
-use crate::data::{Lab, SettingsModel, last_error_detail};
+use crate::chat::{self, Chat, Row as ChatRow};
+use crate::data::{AGENT_LOG_LINES, AgentLog, Lab, SettingsModel, last_error_detail};
+use crate::failure::{FailureDrawer, LogState};
+use crate::observations;
+use crate::theme;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Tab {
     Lab,
     Board,
-    Chat,
     Memory,
     Settings,
 }
@@ -37,6 +42,10 @@ pub enum Message {
     CopySelection,
     CloseSelect,
     ToggleFold(String),
+    ToggleArchive(String),
+    OpenFailure(String),
+    CloseFailure,
+    FailureLog(String, Result<Option<AgentLog>, String>),
     LoadOlder,
     Scrolled(scrollable::Viewport),
     JumpToBottom,
@@ -52,6 +61,7 @@ pub enum Message {
     RefreshModels(bool),
     ModelsLoaded(Vec<(HarnessId, Result<Vec<df_harness::Model>, String>)>),
     SetTheme(ThemeChoice),
+    SystemTheme(iced::theme::Mode),
     MemoryQuery(String),
     MemoryEdit(i64),
     MemoryEditAction(text_editor::Action),
@@ -67,6 +77,10 @@ pub struct App {
     pub chat: Chat,
     settings: SettingsModel,
     appearance: Appearance,
+    /// The OS light/dark mode, used to resolve `ThemeChoice::System` for the view colours.
+    system_theme: iced::theme::Mode,
+    /// The open failure drawer, keyed by agent name; `None` when closed.
+    failure: Option<FailureDrawer>,
     notice: Option<String>,
     busy: bool,
     memory_query: String,
@@ -76,7 +90,20 @@ pub struct App {
     pub last_scroll: Option<iced::widget::operation::RelativeOffset>,
 }
 
+/// The top bar's run status: the mono label next to the coloured dot.
+struct RunStatus {
+    label: String,
+    tone: theme::Tone,
+}
+
 const CHAT_ID: &str = "chat";
+/// The status subscription's interval, shown in the Lab footer.
+const POLL_INTERVAL: Duration = Duration::from_millis(700);
+/// The daemon rewrites status every ~2s while the lab runs and not at all while Stopped, so a
+/// status older than this really means the writer stopped.
+const STALE_AFTER: Duration = Duration::from_secs(6);
+/// Below this window width the Lab columns stack instead of sitting side by side.
+const NARROW_LAB_WIDTH: f32 = 1024.0;
 
 /// What a Copy action puts on the clipboard: the original Markdown for a message, only the code
 /// for a code block, the selected part in the Select view.
@@ -106,12 +133,14 @@ impl App {
         };
         let mut app = App {
             appearance: lab.appearance(),
+            system_theme: iced::theme::Mode::None,
             lab,
-            tab: Tab::Chat,
+            tab: Tab::Lab,
             status: LabStatus::default(),
             error_detail: None,
             chat: Chat::default(),
             settings,
+            failure: None,
             notice: None,
             busy: false,
             memory_query: String::new(),
@@ -120,12 +149,28 @@ impl App {
             last_scroll: None,
         };
         app.refresh();
-        (app, Task::done(Message::RefreshModels(false)))
+        (
+            app,
+            Task::batch([
+                Task::done(Message::RefreshModels(false)),
+                iced::system::theme().map(Message::SystemTheme),
+            ]),
+        )
     }
 
     /// With `anchor_bottom`, relative offset 0.0 is the newest message.
     pub fn is_bottom_offset(relative_y: f32) -> bool {
         relative_y < 0.005
+    }
+
+    /// Whether a team's Historical Workers Archive is expanded; the choice lives in `desktop.toml`.
+    pub fn archive_expanded(&self, team: &str) -> bool {
+        self.appearance.archive_expanded(team)
+    }
+
+    /// The open failure drawer, if any.
+    pub fn failure_drawer(&self) -> Option<&FailureDrawer> {
+        self.failure.as_ref()
     }
 
     fn snap_to_bottom(&mut self) -> Task<Message> {
@@ -136,6 +181,12 @@ impl App {
 
     fn refresh(&mut self) {
         self.status = self.lab.status();
+        // A drawer for a worker that left the lab (or the whole lab) closes itself.
+        if let Some(drawer) = &self.failure
+            && self.status.agent(&drawer.agent).is_none()
+        {
+            self.failure = None;
+        }
         self.error_detail = last_error_detail(&self.lab.paths, &self.status);
         self.chat.sync(&self.lab.conversation());
         if self.tab == Tab::Memory && self.editing.is_none() {
@@ -178,6 +229,26 @@ impl App {
             Message::SelectAction(a) => self.chat.select_action(a),
             Message::CloseSelect => self.chat.selecting = None,
             Message::ToggleFold(id) => self.chat.toggle_fold(&id),
+            Message::ToggleArchive(team) => {
+                let expanded = !self.appearance.archive_expanded(&team);
+                self.appearance.set_archive_expanded(&team, expanded);
+                let _ = self.appearance.save(&self.lab.state.desktop_toml());
+            }
+            Message::OpenFailure(agent) => {
+                self.failure = Some(FailureDrawer::open(agent.clone()));
+                // The log is read off the UI thread and is applied only to this drawer.
+                let lab = self.lab.clone();
+                let key = agent.clone();
+                return Task::perform(async move { lab.agent_log(&agent) }, move |result| {
+                    Message::FailureLog(key.clone(), result)
+                });
+            }
+            Message::CloseFailure => self.failure = None,
+            Message::FailureLog(agent, result) => {
+                if let Some(drawer) = &mut self.failure {
+                    drawer.apply_log(&agent, result);
+                }
+            }
             Message::LoadOlder => self.chat.load_older(),
             Message::Scrolled(v) => self
                 .chat
@@ -257,6 +328,7 @@ impl App {
                 self.appearance.theme = t;
                 let _ = self.appearance.save(&self.lab.state.desktop_toml());
             }
+            Message::SystemTheme(mode) => self.system_theme = mode,
             Message::MemoryQuery(q) => {
                 self.memory_query = q;
                 self.memory = self.lab.memory(&self.memory_query).unwrap_or_default();
@@ -289,20 +361,11 @@ impl App {
         Task::none()
     }
 
-    pub fn view(&self) -> Element<'_, Message> {
-        let tabs = row(
-            [Tab::Lab, Tab::Board, Tab::Chat, Tab::Memory, Tab::Settings].map(|t| {
-                let b = button(text(format!("{t:?}"))).on_press(Message::Tab(t));
-                (if t == self.tab {
-                    b.style(button::primary)
-                } else {
-                    b.style(button::text)
-                })
-                .into()
-            }),
-        )
-        .spacing(4);
-        let state = match self.status.state {
+    /// How the lab state reads in the top bar: Running is "Active"; Starting, Paused, Stopping and
+    /// Killed keep their names; PausedUntil keeps its "Paused until HH:MM" label.
+    fn run_status(&self) -> RunStatus {
+        let label = match self.status.state {
+            LabState::Running => "Active".to_string(),
             LabState::PausedUntil => format!(
                 "Paused until {}",
                 self.status
@@ -314,24 +377,60 @@ impl App {
             ),
             other => format!("{other:?}"),
         };
-        let lifecycle = if matches!(self.status.state, LabState::Stopped) {
-            button("Start")
-                .on_press_maybe((!self.busy).then_some(Message::Start))
-                .style(button::success)
-        } else {
-            button("Stop")
-                .on_press_maybe((!self.busy).then_some(Message::Stop))
-                .style(button::danger)
+        let tone = match self.status.state {
+            LabState::Running => theme::Tone::Ok,
+            LabState::Stopped => theme::Tone::Muted,
+            LabState::Killed => theme::Tone::Danger,
+            LabState::Starting
+            | LabState::Stopping
+            | LabState::Paused
+            | LabState::PausedUntil => theme::Tone::Warning,
         };
+        RunStatus { label, tone }
+    }
+
+    pub fn view(&self) -> Element<'_, Message> {
+        let tabs = row([Tab::Lab, Tab::Board, Tab::Memory, Tab::Settings].map(|t| {
+            let active = t == self.tab;
+            button(text(format!("{t:?}")).size(13))
+                .padding([4.0, 12.0])
+                .on_press(Message::Tab(t))
+                .style(theme::tab(active))
+                .into()
+        }))
+        .spacing(4);
+
+        let run = self.run_status();
+        let run_status = row![
+            container(Space::new().width(8.0).height(8.0)).style(theme::dot(run.tone)),
+            text(run.label).font(theme::MONO).size(13),
+        ]
+        .spacing(6)
+        .align_y(Alignment::Center);
+
+        let stopped = matches!(self.status.state, LabState::Stopped);
+        let controls_locked = self.busy
+            || matches!(self.status.state, LabState::Starting | LabState::Stopping);
+        let start = button(text("Start").size(13))
+            .padding([4.0, 12.0])
+            .on_press_maybe((!controls_locked && stopped).then_some(Message::Start))
+            .style(theme::segment(theme::Segment::Start, stopped));
+        let stop = button(text("Stop").size(13))
+            .padding([4.0, 12.0])
+            .on_press_maybe((!controls_locked && !stopped).then_some(Message::Stop))
+            .style(theme::segment(theme::Segment::Stop, !stopped));
+        let run_control = row![start, stop].spacing(0);
+
         let header = row![
             tabs,
             Space::new().width(Length::Fill),
-            text(state),
-            lifecycle
+            run_status,
+            run_control
         ]
         .spacing(12)
         .align_y(Alignment::Center)
         .padding(8);
+        let header = container(header).style(theme::top_bar);
         let mut body = column![header, rule::horizontal(1)];
         if let Some(n) = &self.notice {
             body = body.push(
@@ -343,11 +442,12 @@ impl App {
         let page: Element<'_, Message> = match self.tab {
             Tab::Lab => self.view_lab(),
             Tab::Board => self.view_board(),
-            Tab::Chat => self.view_chat(),
             Tab::Memory => self.view_memory(),
             Tab::Settings => self.view_settings(),
         };
-        body.push(page).into()
+        body.push(container(page).height(Length::Fill))
+            .height(Length::Fill)
+            .into()
     }
 
     /// `  queued #N` while the agent waits for a slot in the Lab view; empty otherwise.
@@ -358,11 +458,120 @@ impl App {
     }
 
     fn view_lab(&self) -> Element<'_, Message> {
-        let mut c = column![text(format!("Lab {}", self.lab.paths.name)).size(22)]
-            .spacing(10)
-            .padding(16);
+        responsive(move |size| self.view_lab_layout(size)).into()
+    }
+
+    /// Two columns side by side, or stacked (observations first) in a narrow window.
+    fn view_lab_layout(&self, size: Size) -> Element<'_, Message> {
+        if size.width < NARROW_LAB_WIDTH {
+            column![
+                container(self.view_observations())
+                    .width(Length::Fill)
+                    .height(Length::FillPortion(45)),
+                rule::horizontal(1),
+                container(self.view_conversation())
+                    .width(Length::Fill)
+                    .height(Length::FillPortion(55)),
+            ]
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .into()
+        } else {
+            row![
+                container(self.view_conversation())
+                    .width(Length::FillPortion(58))
+                    .height(Length::Fill),
+                rule::vertical(1),
+                container(self.view_observations())
+                    .width(Length::FillPortion(42))
+                    .height(Length::Fill),
+            ]
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .into()
+        }
+    }
+
+    /// The left column: a fixed header, the conversation and the composer pinned to the bottom.
+    fn view_conversation(&self) -> Element<'_, Message> {
+        let t = self.tokens();
+        let header = container(
+            row![
+                text("ORCHESTRATOR CONVERSATION LOG")
+                    .font(theme::MONO)
+                    .size(12)
+                    .color(t.text_muted),
+                Space::new().width(Length::Fill),
+                text("Channel: #lab-orchestration")
+                    .font(theme::MONO)
+                    .size(12)
+                    .color(t.text_muted),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center),
+        )
+        .padding([8, 12])
+        .style(theme::panel_header);
+        let mut page = column![header, rule::horizontal(1), self.view_chat_log()];
+        if let Some(select) = self.view_select() {
+            page = page.push(select);
+        }
+        page = page
+            .push(rule::horizontal(1))
+            .push(container(self.view_composer()).padding(12))
+            .height(Length::Fill);
+        page.into()
+    }
+
+    /// The right column: the failure drawer when one is open, else the observations.
+    fn view_observations(&self) -> Element<'_, Message> {
+        if let Some(drawer) = &self.failure {
+            return self.view_failure_drawer(drawer);
+        }
+        let t = self.tokens();
+        let observed = observations::derive(&self.status.agents);
+        let mut counters = row![].spacing(12).align_y(Alignment::Center);
+        if observed.active_count > 0 {
+            counters = counters.push(
+                text(format!("● {} Active", observed.active_count))
+                    .font(theme::MONO)
+                    .size(12)
+                    .color(t.ok),
+            );
+        }
+        if observed.failed_count > 0 {
+            counters = counters.push(
+                text(format!("● {} Failed", observed.failed_count))
+                    .font(theme::MONO)
+                    .size(12)
+                    .color(t.danger),
+            );
+        }
+        let header = container(
+            row![
+                text("LIVE LAB OBSERVATIONS")
+                    .font(theme::MONO)
+                    .size(12)
+                    .color(t.text_muted),
+                container(
+                    text("Real-time")
+                        .font(theme::MONO)
+                        .size(11)
+                        .color(t.text_muted),
+                )
+                .padding([2, 8])
+                .style(theme::badge),
+                Space::new().width(Length::Fill),
+                counters,
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center),
+        )
+        .padding([8, 12])
+        .style(theme::panel_header);
+        let mut c = column![].spacing(10).padding(16);
         if let Some(reason) = &self.status.pause_reason {
-            c = c.push(text(format!("Paused: {reason}")));
+            c = c.push(text(format!("Paused: {reason}")).size(13).color(t.warning));
         }
         if let Some(detail) = &self.error_detail {
             c = c.push(
@@ -377,45 +586,422 @@ impl App {
                 .style(container::rounded_box),
             );
         }
-        let mut teams: std::collections::BTreeMap<String, Vec<&df_core::status::AgentStatus>> =
-            Default::default();
-        for a in &self.status.agents {
-            teams
-                .entry(a.team.clone().unwrap_or_else(|| "lab".into()))
-                .or_default()
-                .push(a);
+        for team in &observed.teams {
+            c = c.push(self.view_team_card(team));
         }
-        for (team, agents) in teams {
-            let mut t = column![text(format!("Team {team}")).size(17)].spacing(4);
-            for a in agents {
-                let since = a
-                    .turn_started
-                    .as_deref()
-                    .and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok())
-                    .map(|t| format!(" since {}", t.with_timezone(&Local).format("%H:%M:%S")))
-                    .unwrap_or_default();
-                let queued = Self::queued_suffix(a);
-                t = t.push(
-                    text(format!(
-                        "{:<20} {:<12} {} {}  pid {}  {:?}{queued}{since}",
-                        a.name,
-                        a.role,
-                        a.harness,
-                        a.model,
-                        a.pid.map_or("-".into(), |p| p.to_string()),
-                        a.state
-                    ))
-                    .font(Font::MONOSPACE),
-                );
+        column![
+            header,
+            rule::horizontal(1),
+            scrollable(c).height(Length::Fill),
+            rule::horizontal(1),
+            self.view_lab_footer(),
+        ]
+        .height(Length::Fill)
+        .into()
+    }
+
+    /// The failure drawer in the right column: the worker's fields, its error lines and the tail
+    /// of its own log. `Close` or Esc brings the observations back.
+    fn view_failure_drawer(&self, drawer: &FailureDrawer) -> Element<'_, Message> {
+        let t = self.tokens();
+        let header = container(
+            row![
+                text("WORKER FAILURE")
+                    .font(theme::MONO)
+                    .size(12)
+                    .color(t.text_muted),
+                Space::new().width(Length::Fill),
+                button(text("Close").size(12))
+                    .padding([2, 10])
+                    .on_press(Message::CloseFailure)
+                    .style(button::secondary),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center),
+        )
+        .padding([8, 12])
+        .style(theme::panel_header);
+
+        let mut body = column![].spacing(10).padding(16);
+        if let Some(a) = self.status.agent(&drawer.agent) {
+            body = body.push(
+                text(a.name.clone())
+                    .font(Font {
+                        weight: iced::font::Weight::Bold,
+                        ..theme::MONO
+                    })
+                    .size(20)
+                    .color(t.danger),
+            );
+            body = body.push(
+                column![
+                    self.detail_row("Role", a.role.to_string()),
+                    self.detail_row("Team", a.team.clone().unwrap_or_else(|| "lab".into())),
+                    self.detail_row(
+                        "Harness",
+                        match &a.effort {
+                            Some(e) => format!("{} / {} (effort {e})", a.harness, a.model),
+                            None => format!("{} / {}", a.harness, a.model),
+                        },
+                    ),
+                    self.detail_row("PID", a.pid.map_or_else(|| "-".into(), |p| p.to_string())),
+                    self.detail_row("State", format!("{:?}", a.state)),
+                ]
+                .spacing(4),
+            );
+
+            body = body.push(section_label("LAST EVENT", t.text_muted));
+            body = body.push(
+                text(a.last_event.clone().unwrap_or_else(|| "none".into()))
+                    .font(theme::MONO)
+                    .size(12)
+                    .color(t.text),
+            );
+
+            let warning_tone = if a.warnings.is_empty() {
+                t.text_muted
+            } else {
+                t.warning
+            };
+            body = body.push(section_label(
+                &format!("WARNINGS ({})", a.warnings.len()),
+                warning_tone,
+            ));
+            if a.warnings.is_empty() {
+                body = body.push(text("none").font(theme::MONO).size(12).color(t.text_muted));
+            } else {
+                for warning in &a.warnings {
+                    body = body.push(
+                        text(warning.clone())
+                            .font(theme::MONO)
+                            .size(12)
+                            .color(t.warning),
+                    );
+                }
             }
-            c = c.push(
-                container(t)
-                    .padding(10)
-                    .style(container::rounded_box)
-                    .width(Length::Fill),
+
+            if let Some(turn_error) = turn_error_for(&a.name, &self.status) {
+                body = body.push(section_label("LAST TURN ERROR", t.danger));
+                body = body.push(
+                    text(turn_error.to_string())
+                        .font(theme::MONO)
+                        .size(12)
+                        .color(t.text),
+                );
+                if let Some(detail) = &self.error_detail {
+                    body = body.push(
+                        text(detail.clone())
+                            .font(theme::MONO)
+                            .size(12)
+                            .color(t.text_muted),
+                    );
+                }
+            }
+        } else {
+            body = body.push(
+                text(format!("{} is no longer in the lab.", drawer.agent))
+                    .font(theme::MONO)
+                    .size(13)
+                    .color(t.text_muted),
             );
         }
-        scrollable(c).into()
+
+        let log_label = match &drawer.log {
+            LogState::Loaded(Some(log)) => {
+                format!("AGENT LOG · {} · last {AGENT_LOG_LINES} lines", log.file)
+            }
+            _ => "AGENT LOG".to_string(),
+        };
+        body = body.push(section_label(&log_label, t.text_muted));
+        let log_body: Element<'_, Message> = match &drawer.log {
+            LogState::Loading => text("Loading log…")
+                .font(theme::MONO)
+                .size(12)
+                .color(t.text_muted)
+                .into(),
+            LogState::Failed(e) => text(format!("Could not read the log: {e}"))
+                .font(theme::MONO)
+                .size(12)
+                .color(t.danger)
+                .into(),
+            LogState::Loaded(None) => text("no log file")
+                .font(theme::MONO)
+                .size(12)
+                .color(t.text_muted)
+                .into(),
+            LogState::Loaded(Some(log)) => container(
+                text(log.text.clone())
+                    .font(theme::MONO)
+                    .size(11)
+                    .color(t.text),
+            )
+            .padding(8)
+            .width(Length::Fill)
+            .style(theme::team_card)
+            .into(),
+        };
+        body = body.push(log_body);
+
+        column![
+            header,
+            rule::horizontal(1),
+            scrollable(body).height(Length::Fill),
+            rule::horizontal(1),
+            self.view_lab_footer(),
+        ]
+        .height(Length::Fill)
+        .into()
+    }
+
+    /// One field row of the failure drawer: a muted label and a mono value.
+    fn detail_row(&self, label: &str, value: String) -> Element<'_, Message> {
+        let t = self.tokens();
+        row![
+            text(label.to_string())
+                .font(theme::MONO)
+                .size(11)
+                .color(t.text_muted)
+                .width(Length::Fixed(96.0)),
+            text(value).font(theme::MONO).size(12).color(t.text),
+        ]
+        .spacing(8)
+        .into()
+    }
+
+    /// One team card: the header, then active workers, failed workers and the archive, in order.
+    fn view_team_card<'a>(&'a self, team: &observations::Team<'a>) -> Element<'a, Message> {
+        let t = self.tokens();
+        let badge_tone = match team.badge {
+            observations::TeamBadge::Attention(_) => theme::Tone::Danger,
+            observations::TeamBadge::Working => theme::Tone::Ok,
+            observations::TeamBadge::Inactive => theme::Tone::Muted,
+        };
+        let mut header = row![
+            text(format!("Team {}", team.name))
+                .font(Font {
+                    weight: iced::font::Weight::Bold,
+                    ..theme::MONO
+                })
+                .size(14)
+                .color(t.text),
+        ]
+        .spacing(4)
+        .align_y(Alignment::Center);
+        if let Some(role) = team.role {
+            header = header.push(
+                text(format!(" / {role}"))
+                    .font(theme::MONO)
+                    .size(12)
+                    .color(t.text_muted),
+            );
+        }
+        header = header.push(Space::new().width(Length::Fill)).push(
+            container(text(team.badge.label()).font(theme::MONO).size(11))
+                .padding([2, 8])
+                .style(theme::team_badge(badge_tone)),
+        );
+
+        let mut body = column![].spacing(6);
+        for a in &team.working {
+            body = body.push(self.view_active_row(a));
+        }
+        if !team.failed.is_empty() {
+            body = body.push(
+                text("FAILED WORKERS (NEEDS REVIEW)")
+                    .font(theme::MONO)
+                    .size(11)
+                    .color(t.danger),
+            );
+            for a in &team.failed {
+                body = body.push(self.view_failed_row(a));
+            }
+        }
+        if !team.archive.is_empty() {
+            body = body.push(self.view_archive(team));
+        }
+        container(column![header, rule::horizontal(1).style(card_divider), body].spacing(8))
+            .padding(12)
+            .width(Length::Fill)
+            .style(theme::team_card)
+            .into()
+    }
+
+    /// An active worker: green dot, bold name, harness/model, pid, and when its turn started.
+    fn view_active_row(&self, a: &AgentStatus) -> Element<'_, Message> {
+        let t = self.tokens();
+        let pid = a
+            .pid
+            .map_or_else(|| "pid -".to_string(), |p| format!("pid {p}"));
+        let queued = Self::queued_suffix(a);
+        let since = Self::since_label(a)
+            .map(|s| format!("Working since {s}"))
+            .unwrap_or_default();
+        row![
+            container(Space::new().width(8.0).height(8.0)).style(theme::dot(theme::Tone::Ok)),
+            text(a.name.clone())
+                .font(Font {
+                    weight: iced::font::Weight::Bold,
+                    ..theme::MONO
+                })
+                .size(13)
+                .color(t.text),
+            text(format!("{}/{}", a.harness, a.model))
+                .font(theme::MONO)
+                .size(11)
+                .color(t.text_muted),
+            text(format!("{pid}{queued}"))
+                .font(theme::MONO)
+                .size(11)
+                .color(t.text_muted),
+            Space::new().width(Length::Fill),
+            text(since).font(theme::MONO).size(11).color(t.ok),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center)
+        .width(Length::Fill)
+        .into()
+    }
+
+    /// A failed or hung worker: the whole row is a button for the future failure drawer.
+    fn view_failed_row(&self, a: &AgentStatus) -> Element<'_, Message> {
+        let t = self.tokens();
+        let label = if a.state == AgentState::Hung {
+            "Hung"
+        } else {
+            "Failed"
+        };
+        button(
+            row![
+                text(a.name.clone())
+                    .font(Font {
+                        weight: iced::font::Weight::Bold,
+                        ..theme::MONO
+                    })
+                    .size(13)
+                    .color(t.danger),
+                text(format!("{}/{}", a.harness, a.model))
+                    .font(theme::MONO)
+                    .size(11)
+                    .color(t.text_muted),
+                Space::new().width(Length::Fill),
+                container(text(label).font(theme::MONO).size(11))
+                    .padding([1, 6])
+                    .style(theme::danger_pill),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center)
+            .width(Length::Fill),
+        )
+        .padding([6, 8])
+        .width(Length::Fill)
+        .on_press(Message::OpenFailure(a.name.clone()))
+        .style(theme::failed_row)
+        .into()
+    }
+
+    /// The collapsible archive, collapsed unless the user expanded this team before.
+    fn view_archive<'a>(&'a self, team: &observations::Team<'a>) -> Element<'a, Message> {
+        let t = self.tokens();
+        let expanded = self.appearance.archive_expanded(&team.name);
+        let chevron = if expanded { "⌄" } else { "›" };
+        let pill = format!("{} Done · {} Stopped", team.done_count, team.stopped_count);
+        let mut section = column![
+            button(
+                row![
+                    text(chevron).font(theme::MONO).size(14).color(t.text_muted),
+                    text("Historical Workers Archive")
+                        .font(theme::MONO)
+                        .size(12)
+                        .color(t.text_muted),
+                    Space::new().width(Length::Fill),
+                    container(text(pill).font(theme::MONO).size(11))
+                        .padding([1, 6])
+                        .style(theme::badge),
+                ]
+                .spacing(6)
+                .align_y(Alignment::Center)
+                .width(Length::Fill),
+            )
+            .padding([4, 6])
+            .width(Length::Fill)
+            .on_press(Message::ToggleArchive(team.name.clone()))
+            .style(theme::archive_row)
+        ]
+        .spacing(4);
+        if expanded {
+            for a in &team.archive {
+                section = section.push(
+                    text(Self::archive_line(a))
+                        .font(theme::MONO)
+                        .size(11)
+                        .color(t.text_muted),
+                );
+            }
+        }
+        section.into()
+    }
+
+    /// `HH:mm:ss` of the worker's current turn, when it has one.
+    fn since_label(a: &AgentStatus) -> Option<String> {
+        a.turn_started
+            .as_deref()
+            .and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok())
+            .map(|t| t.with_timezone(&Local).format("%H:%M:%S").to_string())
+    }
+
+    /// The compact one-line archive row of the old Lab screen.
+    fn archive_line(a: &AgentStatus) -> String {
+        let pid = a.pid.map_or_else(|| "-".to_string(), |p| p.to_string());
+        let since = Self::since_label(a)
+            .map(|t| format!(" since {t}"))
+            .unwrap_or_default();
+        format!(
+            "{:<20} {:<12} {} {}  pid {pid}  {:?}{}{since}",
+            a.name,
+            a.role,
+            a.harness,
+            a.model,
+            a.state,
+            Self::queued_suffix(a)
+        )
+    }
+
+    /// The right column's status bar: the lab name and the real polling interval, amber when the
+    /// last status update is stale.
+    fn view_lab_footer(&self) -> Element<'_, Message> {
+        let t = self.tokens();
+        let lab = if self.status.lab.trim().is_empty() {
+            self.lab.paths.name.as_str()
+        } else {
+            self.status.lab.as_str()
+        };
+        let stale = is_stale(
+            self.status.updated.as_deref(),
+            self.status.state,
+            chrono::Utc::now(),
+        );
+        let mut polling = format!("Polling: {}", polling_label(POLL_INTERVAL));
+        if stale {
+            polling.push_str(" · stale");
+        }
+        let polling_color = if stale { t.warning } else { t.text_muted };
+        container(
+            row![
+                text(lab.to_string())
+                    .font(theme::MONO)
+                    .size(12)
+                    .color(t.text_muted),
+                Space::new().width(Length::Fill),
+                text(polling)
+                    .font(theme::MONO)
+                    .size(12)
+                    .color(polling_color),
+            ]
+            .align_y(Alignment::Center),
+        )
+        .padding([6, 12])
+        .style(theme::panel_header)
+        .into()
     }
 
     fn view_board(&self) -> Element<'_, Message> {
@@ -443,9 +1029,9 @@ impl App {
         scrollable(c).into()
     }
 
-    fn view_chat(&self) -> Element<'_, Message> {
-        let width = chat_width(&self.appearance);
-        let mut col = column![].spacing(10).padding(16).max_width(width);
+    /// The scrolling message list and the "new messages" pill in the Lab's conversation column.
+    fn view_chat_log(&self) -> Element<'_, Message> {
+        let mut col = column![].spacing(10).padding(16);
         if self.chat.has_older() {
             col = col.push(
                 button("Load older messages")
@@ -484,7 +1070,7 @@ impl App {
             .on_scroll(Message::Scrolled)
             .anchor_bottom()
             .height(Length::Fill);
-        let mut stack = column![list];
+        let mut stack = column![list].height(Length::Fill);
         if self.chat.unseen > 0 {
             stack = stack.push(
                 container(
@@ -495,6 +1081,36 @@ impl App {
                 .center_x(Length::Fill),
             );
         }
+        stack.into()
+    }
+
+    /// The read-only Select view for the picked message in the Lab's conversation column.
+    fn view_select(&self) -> Option<Element<'_, Message>> {
+        let (_, content) = self.chat.selecting.as_ref()?;
+        let select = container(
+            column![
+                text("Select text, then Copy (or Ctrl+C)").size(13),
+                text_editor(content)
+                    .on_action(Message::SelectAction)
+                    .height(240)
+                    .font(Font::MONOSPACE),
+                row![
+                    button("Copy selection").on_press(Message::CopySelection),
+                    button("Close")
+                        .on_press(Message::CloseSelect)
+                        .style(button::secondary)
+                ]
+                .spacing(8)
+            ]
+            .spacing(6),
+        )
+        .padding(12)
+        .style(container::rounded_box);
+        Some(container(select).center_x(Length::Fill).padding(8).into())
+    }
+
+    /// The composer row: the multiline editor plus Send at the bottom of the Lab conversation.
+    fn view_composer(&self) -> Element<'_, Message> {
         let lines = self.chat.composer.line_count();
         let composer = text_editor(&self.chat.composer)
             .placeholder("Message the Orchestrator — Enter sends, Shift+Enter adds a line")
@@ -507,36 +1123,10 @@ impl App {
         let send = button("Send")
             .on_press(Message::Send)
             .style(button::primary);
-        let bottom = container(
-            container(row![composer, send].spacing(8).align_y(Alignment::End)).max_width(width),
-        )
-        .center_x(Length::Fill)
-        .padding(12);
-        let mut page = column![stack.height(Length::Fill), bottom];
-        if let Some((_, content)) = &self.chat.selecting {
-            let sel = container(
-                column![
-                    text("Select text, then Copy (or Ctrl+C)").size(13),
-                    text_editor(content)
-                        .on_action(Message::SelectAction)
-                        .height(240)
-                        .font(Font::MONOSPACE),
-                    row![
-                        button("Copy selection").on_press(Message::CopySelection),
-                        button("Close")
-                            .on_press(Message::CloseSelect)
-                            .style(button::secondary)
-                    ]
-                    .spacing(8)
-                ]
-                .spacing(6),
-            )
-            .padding(12)
-            .style(container::rounded_box)
-            .max_width(width);
-            page = page.push(container(sel).center_x(Length::Fill).padding(8));
-        }
-        page.into()
+        row![composer, send]
+            .spacing(8)
+            .align_y(Alignment::End)
+            .into()
     }
 
     fn view_message<'a>(
@@ -544,11 +1134,14 @@ impl App {
         m: &'a chat::ChatMessage,
         label: Option<String>,
     ) -> Element<'a, Message> {
+        let t = self.tokens();
+        let variant = m.variant();
+        let is_system = variant == chat::Variant::System;
         let settings = markdown::Settings::with_text_size(
             15,
-            markdown::Style::from(&theme_for(&self.appearance).unwrap_or(Theme::Light)),
+            markdown::Style::from(&self.resolved_theme()),
         );
-        let folded = m.is_folded(self.appearance.fold_lines);
+        let folded = !is_system && m.is_folded(self.appearance.fold_lines);
         let items: Vec<&markdown::Item> = if folded {
             let mut lines = 0;
             m.items
@@ -562,8 +1155,59 @@ impl App {
             m.items.iter().collect()
         };
         let viewer = ChatViewer;
-        let content = markdown::view_with(items, settings, &viewer);
-        let time = text(m.ts.with_timezone(&Local).format("%H:%M").to_string()).size(12);
+        let content: Element<'a, Message> = if is_system {
+            text(m.shown.clone())
+                .font(theme::MONO)
+                .size(13)
+                .color(t.text_muted)
+                .into()
+        } else {
+            markdown::view_with(items, settings, &viewer)
+        };
+        let mut body = column![].spacing(6);
+        let heading = match variant {
+            chat::Variant::User => Some("You".to_string()),
+            chat::Variant::System | chat::Variant::Orchestrator => label,
+        };
+        if let Some(l) = heading {
+            body = body.push(match variant {
+                chat::Variant::User => text(l).font(theme::MONO).size(12).color(t.accent),
+                chat::Variant::System => text(l)
+                    .font(Font {
+                        weight: iced::font::Weight::Bold,
+                        ..theme::MONO
+                    })
+                    .size(13)
+                    .color(t.text),
+                chat::Variant::Orchestrator => text(l)
+                    .font(Font {
+                        weight: iced::font::Weight::Bold,
+                        ..Font::DEFAULT
+                    })
+                    .size(13)
+                    .color(t.text),
+            });
+        }
+        body = body.push(content);
+        if !is_system {
+            if folded {
+                body = body.push(
+                    button(text("Show more").size(13))
+                        .style(button::secondary)
+                        .on_press(Message::ToggleFold(m.id.clone())),
+                );
+            } else if m.lines > self.appearance.fold_lines {
+                body = body.push(
+                    button(text("Show less").size(13))
+                        .style(button::secondary)
+                        .on_press(Message::ToggleFold(m.id.clone())),
+                );
+            }
+        }
+        let time = text(m.ts.with_timezone(&Local).format("%H:%M").to_string())
+            .font(theme::MONO)
+            .size(11)
+            .color(t.text_muted);
         let mut actions = row![
             time,
             Space::new().width(Length::Fill),
@@ -590,37 +1234,19 @@ impl App {
                     .style(button::danger),
             );
         }
-        let mut c = column![].spacing(6);
-        if let Some(l) = label {
-            c = c.push(text(l).size(13).font(Font {
-                weight: iced::font::Weight::Bold,
-                ..Font::DEFAULT
-            }));
-        }
-        c = c.push(content);
-        if folded {
-            c = c.push(
-                button(text("Show more").size(13))
-                    .style(button::secondary)
-                    .on_press(Message::ToggleFold(m.id.clone())),
-            );
-        } else if m.lines > self.appearance.fold_lines {
-            c = c.push(
-                button(text("Show less").size(13))
-                    .style(button::secondary)
-                    .on_press(Message::ToggleFold(m.id.clone())),
-            );
-        }
-        c = c.push(actions);
-        let bubble = container(c)
+        let card = column![body, rule::horizontal(1).style(card_divider), actions].spacing(8);
+        let card = container(card)
             .padding(12)
             .width(Length::Fill)
-            .style(if m.side == Side::User {
-                container::bordered_box
-            } else {
-                container::rounded_box
-            });
-        bubble.into()
+            .style(message_card_style(variant == chat::Variant::User));
+        if variant == chat::Variant::User {
+            container(card)
+                .padding(Padding::ZERO.left(32.0))
+                .width(Length::Fill)
+                .into()
+        } else {
+            card.into()
+        }
     }
 
     fn view_memory(&self) -> Element<'_, Message> {
@@ -737,17 +1363,101 @@ impl App {
     }
 
     pub fn subscription(&self) -> Subscription<Message> {
-        iced::time::every(Duration::from_millis(700)).map(|_| Message::Tick)
+        let ticks = iced::time::every(POLL_INTERVAL).map(|_| Message::Tick);
+        let theme = iced::system::theme_changes().map(Message::SystemTheme);
+        if self.failure.is_none() {
+            return Subscription::batch([ticks, theme]);
+        }
+        Subscription::batch([
+            ticks,
+            theme,
+            iced::event::listen_with(escape_event),
+        ])
     }
 
     pub fn theme(&self) -> Option<Theme> {
         theme_for(&self.appearance)
     }
+
+    /// The theme the renderer uses: the explicit choice, or the system's resolved theme.
+    fn resolved_theme(&self) -> Theme {
+        resolved_theme(&self.appearance, self.system_theme)
+    }
+
+    /// The colour palette for the theme the renderer resolved, including the system theme.
+    fn tokens(&self) -> &'static theme::Tokens {
+        theme::tokens_for_theme(&self.resolved_theme())
+    }
 }
 
-/// The chat column's width from the appearance setting.
-pub fn chat_width(a: &Appearance) -> f32 {
-    a.chat_width.clamp(420.0, 1600.0)
+/// An uppercase mono section label of the failure drawer.
+fn section_label(label: &str, color: iced::Color) -> Element<'static, Message> {
+    text(label.to_string())
+        .font(theme::MONO)
+        .size(11)
+        .color(color)
+        .into()
+}
+
+/// The lab's last turn error when its first word is this agent; another worker's error is not
+/// this worker's failure reason.
+pub fn turn_error_for<'a>(agent: &str, status: &'a LabStatus) -> Option<&'a str> {
+    let error = status.last_turn_error.as_deref()?;
+    let (who, _) = error.split_once(' ')?;
+    (who == agent).then_some(error)
+}
+
+/// Esc closes the failure drawer.
+fn escape_message(event: &iced::keyboard::Event) -> Option<Message> {
+    match event {
+        iced::keyboard::Event::KeyPressed {
+            key: iced::keyboard::Key::Named(iced::keyboard::key::Named::Escape),
+            ..
+        } => Some(Message::CloseFailure),
+        _ => None,
+    }
+}
+
+/// The subscription adapter: it takes every event, not only the ignored ones, so Esc also closes
+/// the drawer while the composer or the Select editor holds focus (its default Esc unfocuses).
+fn escape_event(
+    event: iced::Event,
+    _status: iced::event::Status,
+    _window: iced::window::Id,
+) -> Option<Message> {
+    match event {
+        iced::Event::Keyboard(event) => escape_message(&event),
+        _ => None,
+    }
+}
+
+/// The polling interval as the Lab footer shows it: `700ms`, `1s` or `1.5s`.
+pub fn polling_label(interval: Duration) -> String {
+    let millis = interval.as_millis();
+    if millis < 1000 {
+        format!("{millis}ms")
+    } else if millis.is_multiple_of(1000) {
+        format!("{}s", millis / 1000)
+    } else {
+        format!("{:.1}s", interval.as_secs_f64())
+    }
+}
+
+/// The last status update is older than [`STALE_AFTER`]; a stopped lab writes no status at all,
+/// so it is never stale.
+pub fn is_stale(
+    updated: Option<&str>,
+    state: LabState,
+    now: chrono::DateTime<chrono::Utc>,
+) -> bool {
+    if matches!(state, LabState::Stopped) {
+        return false;
+    }
+    let Some(updated) = updated.and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok()) else {
+        return false;
+    };
+    let age = now.signed_duration_since(updated);
+    age.num_milliseconds() > STALE_AFTER.as_millis() as i64
 }
 
 /// The app's theme from the appearance setting (`None`: follow the system).
@@ -756,6 +1466,42 @@ pub fn theme_for(a: &Appearance) -> Option<Theme> {
         ThemeChoice::System => None,
         ThemeChoice::Light => Some(Theme::Light),
         ThemeChoice::Dark => Some(Theme::Dark),
+    }
+}
+
+/// The theme the app renders with: the explicit choice, else the system mode's default theme.
+pub fn resolved_theme(a: &Appearance, system: iced::theme::Mode) -> Theme {
+    theme_for(a).unwrap_or_else(|| Theme::default(system))
+}
+
+/// A message card's surface: the user's own messages use the blue-tinted background.
+fn message_card_style(user: bool) -> impl Fn(&Theme) -> container::Style + 'static {
+    move |theme| {
+        let t = theme::tokens_for_theme(theme);
+        container::Style {
+            text_color: Some(t.text),
+            background: Some(Background::Color(if user {
+                t.bg_card_user
+            } else {
+                t.bg_card
+            })),
+            border: Border {
+                color: t.border,
+                width: 1.0,
+                radius: t.radius.into(),
+            },
+            ..container::Style::default()
+        }
+    }
+}
+
+/// The 1px divider between a message body and its footer.
+fn card_divider(theme: &Theme) -> rule::Style {
+    rule::Style {
+        color: theme::tokens_for_theme(theme).border,
+        radius: 0.0.into(),
+        fill_mode: rule::FillMode::Full,
+        snap: true,
     }
 }
 
@@ -874,5 +1620,117 @@ mod tests {
         assert_eq!(App::queued_suffix(&a), "  queued #2");
         a.queued_position = None;
         assert_eq!(App::queued_suffix(&a), "");
+    }
+
+    #[test]
+    fn the_archive_row_keeps_the_old_one_line_format() {
+        let a = AgentStatus {
+            name: "coder-32".into(),
+            role: Role::Coder,
+            team: Some("toy".into()),
+            project: None,
+            harness: HarnessId::ClaudeCode,
+            model: "sonnet".into(),
+            effort: None,
+            pid: Some(1234),
+            state: AgentState::Done,
+            queued_position: None,
+            session_id: None,
+            turn_started: None,
+            last_event: None,
+            restarts: 0,
+            started_by: None,
+            cwd: None,
+            warnings: vec![],
+        };
+        let line = App::archive_line(&a);
+        for part in [
+            "coder-32",
+            "coder",
+            "claude-code",
+            "sonnet",
+            "pid 1234",
+            "Done",
+        ] {
+            assert!(line.contains(part), "{part} missing from {line:?}");
+        }
+    }
+
+    #[test]
+    fn the_footer_shows_the_real_polling_interval() {
+        assert_eq!(polling_label(Duration::from_millis(700)), "700ms");
+        assert_eq!(polling_label(Duration::from_secs(1)), "1s");
+        assert_eq!(polling_label(Duration::from_millis(1500)), "1.5s");
+    }
+
+    #[test]
+    fn a_status_update_older_than_the_stale_window_is_stale_unless_stopped() {
+        let now = chrono::Utc::now();
+        let fresh = (now - chrono::Duration::milliseconds(2500)).to_rfc3339();
+        let old = (now - chrono::Duration::seconds(7)).to_rfc3339();
+        assert!(!is_stale(Some(&fresh), LabState::Running, now));
+        assert!(is_stale(Some(&old), LabState::Running, now));
+        // A stopped lab writes no status, so its age says nothing about polling.
+        assert!(!is_stale(Some(&old), LabState::Stopped, now));
+        assert!(!is_stale(None, LabState::Running, now));
+        assert!(!is_stale(Some("not a timestamp"), LabState::Running, now));
+    }
+
+    #[test]
+    fn system_theme_tokens_match_the_resolved_theme() {
+        let system = Appearance {
+            theme: ThemeChoice::System,
+            ..Appearance::default()
+        };
+        let dark = resolved_theme(&system, iced::theme::Mode::Dark);
+        assert!(dark.extended_palette().is_dark);
+        assert_eq!(theme::tokens_for_theme(&dark), &theme::DARK);
+        let light = resolved_theme(&system, iced::theme::Mode::Light);
+        assert!(!light.extended_palette().is_dark);
+        assert_eq!(theme::tokens_for_theme(&light), &theme::LIGHT);
+    }
+
+    #[test]
+    fn only_the_workers_own_turn_error_is_shown_in_its_drawer() {
+        let status = LabStatus {
+            last_turn_error: Some("coder-1 turn failed (exit 1)".into()),
+            ..LabStatus::default()
+        };
+        assert_eq!(
+            turn_error_for("coder-1", &status),
+            Some("coder-1 turn failed (exit 1)")
+        );
+        assert_eq!(turn_error_for("coder-10", &status), None);
+        assert_eq!(turn_error_for("reviewer-2", &status), None);
+        assert_eq!(turn_error_for("coder-1", &LabStatus::default()), None);
+    }
+
+    #[test]
+    fn escape_closes_the_failure_drawer() {
+        use iced::keyboard::{Event, Key, Location, Modifiers, key};
+        let press = |k: Key| Event::KeyPressed {
+            key: k.clone(),
+            modified_key: k,
+            physical_key: key::Physical::Code(key::Code::Escape),
+            location: Location::Standard,
+            modifiers: Modifiers::empty(),
+            text: None,
+            repeat: false,
+        };
+        let event = press(Key::Named(key::Named::Escape));
+        assert!(matches!(
+            escape_message(&event),
+            Some(Message::CloseFailure)
+        ));
+        // The subscription must close even when a focused editor captured the key.
+        assert!(matches!(
+            escape_event(
+                iced::Event::Keyboard(event),
+                iced::event::Status::Captured,
+                iced::window::Id::unique()
+            ),
+            Some(Message::CloseFailure)
+        ));
+        assert!(escape_message(&press(Key::Character("x".into()))).is_none());
     }
 }

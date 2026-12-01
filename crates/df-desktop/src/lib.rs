@@ -4,6 +4,9 @@
 pub mod app;
 pub mod chat;
 pub mod data;
+pub mod failure;
+pub mod observations;
+pub mod theme;
 
 /// A harness's model list, through the shared cache (one TTL with every other reader).
 pub fn models(

@@ -3,7 +3,7 @@
 //! sockets; the desktop never touches the container.
 
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use df_core::paths::{LabPaths, StatePaths};
 use df_core::roles::{HarnessId, Role, RoleSetting, RolesConfig};
@@ -29,6 +29,11 @@ impl Lab {
             .ok()
             .flatten()
             .unwrap_or_default()
+    }
+
+    /// The tail of the worker's own log for the failure drawer.
+    pub fn agent_log(&self, agent: &str) -> Result<Option<AgentLog>, String> {
+        agent_log_tail(&self.paths, agent)
     }
 
     pub fn conversation(&self) -> Vec<df_hub::mail::Message> {
@@ -126,6 +131,67 @@ pub fn last_error_detail(paths: &LabPaths, status: &LabStatus) -> Option<String>
         .find(|l| l.contains(line))
         .map(|l| l.split_once(' ').map_or(l, |(_, rest)| rest).to_string());
     Some(reason.unwrap_or_else(|| line.to_string()))
+}
+
+/// How many lines of an agent log the failure drawer shows.
+pub const AGENT_LOG_LINES: usize = 200;
+/// The most bytes read from an agent log: the tail is bounded, never the whole file.
+const AGENT_LOG_BYTES: u64 = 128 * 1024;
+
+/// The tail of a worker's own log for the failure drawer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentLog {
+    /// The file it came from, relative to the agent's home.
+    pub file: String,
+    pub text: String,
+}
+
+/// The tail of a worker's own log: its transcript, or its stderr when there is no transcript.
+/// Only the agent's own files under `.df` are read, never `.env` or anything else in the home.
+pub fn agent_log_tail(paths: &LabPaths, agent: &str) -> Result<Option<AgentLog>, String> {
+    let dir = paths.home(agent).join(".df");
+    for name in ["transcript.log", "stderr.log"] {
+        let path = dir.join(name);
+        match tail(&path, AGENT_LOG_LINES, AGENT_LOG_BYTES) {
+            Ok(Some(text)) => {
+                return Ok(Some(AgentLog {
+                    file: format!(".df/{name}"),
+                    text,
+                }));
+            }
+            Ok(None) => {}
+            Err(e) => return Err(format!("{}: {e}", path.display())),
+        }
+    }
+    Ok(None)
+}
+
+/// Reads at most `max_bytes` from the end of a file and keeps its last `lines` lines.
+/// `None` means the file does not exist or is empty.
+fn tail(path: &Path, lines: usize, max_bytes: u64) -> std::io::Result<Option<String>> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut file = match std::fs::File::open(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let len = file.metadata()?.len();
+    let start = len.saturating_sub(max_bytes);
+    file.seek(SeekFrom::Start(start))?;
+    let mut buf = Vec::new();
+    file.take(max_bytes).read_to_end(&mut buf)?;
+    if buf.is_empty() {
+        return Ok(None);
+    }
+    let text = String::from_utf8_lossy(&buf);
+    let mut chunk = text.lines();
+    if start > 0 {
+        // The chunk starts in the middle of a line: drop that partial line.
+        chunk.next();
+    }
+    let mut kept: Vec<&str> = chunk.rev().take(lines).collect();
+    kept.reverse();
+    Ok(Some(kept.join("\n")))
 }
 
 /// The Settings model: per role, only installed and logged-in harnesses are selectable, then a
@@ -285,5 +351,54 @@ mod tests {
         assert!(none.model_offered(Role::Orchestrator));
         // An empty list is no evidence either: the harness may report no models at all.
         assert!(s.model_offered(Role::Orchestrator));
+    }
+
+    #[test]
+    fn the_agent_log_tail_is_bounded_and_ignores_dot_env() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = StatePaths::new(dir.path()).lab("main");
+        assert_eq!(agent_log_tail(&paths, "coder-1").unwrap(), None);
+
+        let home = paths.home("coder-1");
+        let df = home.join(".df");
+        std::fs::create_dir_all(&df).unwrap();
+        std::fs::write(home.join(".env"), "SECRET=1\n").unwrap();
+        let lines: String = (0..500).map(|i| format!("line {i}\n")).collect();
+        std::fs::write(df.join("transcript.log"), &lines).unwrap();
+        let log = agent_log_tail(&paths, "coder-1").unwrap().unwrap();
+        assert_eq!(log.file, ".df/transcript.log");
+        let kept: Vec<&str> = log.text.lines().collect();
+        assert_eq!(kept.len(), AGENT_LOG_LINES);
+        assert_eq!(kept.first(), Some(&"line 300"));
+        assert_eq!(kept.last(), Some(&"line 499"));
+        assert!(!log.text.contains("SECRET"), "the drawer read a .env file");
+
+        // Without a transcript the stderr log is the fallback.
+        let stderr = paths.home("coder-2").join(".df");
+        std::fs::create_dir_all(&stderr).unwrap();
+        std::fs::write(stderr.join("stderr.log"), "boom\n").unwrap();
+        let err = agent_log_tail(&paths, "coder-2").unwrap().unwrap();
+        assert_eq!(err.file, ".df/stderr.log");
+        assert_eq!(err.text, "boom");
+
+        // An agent with no log at all means "no log file", not an error.
+        assert_eq!(agent_log_tail(&paths, "coder-3").unwrap(), None);
+    }
+
+    #[test]
+    fn a_partial_first_line_is_dropped_when_the_tail_is_byte_capped() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("log");
+        std::fs::write(&path, "aaa\nbbb\nccc\n").unwrap();
+        assert_eq!(
+            tail(&path, 10, 6).unwrap().as_deref(),
+            Some("ccc"),
+            "a partial first line leaked into the drawer"
+        );
+        assert_eq!(
+            tail(&path, 10, 1024).unwrap().as_deref(),
+            Some("aaa\nbbb\nccc")
+        );
+        assert_eq!(tail(&dir.path().join("missing"), 10, 1024).unwrap(), None);
     }
 }
