@@ -116,6 +116,8 @@ struct State {
     backoff: BTreeMap<String, (Instant, Duration)>,
     /// Messages for running workers, run as a fresh follow-up job when the worker finishes.
     followups: BTreeMap<String, Vec<(String, String)>>,
+    /// Workers stopped on request, until their run ends: name -> who stopped them.
+    stopped_by: BTreeMap<String, String>,
 }
 
 pub struct Supervisor {
@@ -157,6 +159,7 @@ impl Supervisor {
                 seen_mail: BTreeMap::new(),
                 backoff: BTreeMap::new(),
                 followups: BTreeMap::new(),
+                stopped_by: BTreeMap::new(),
             }),
             paths,
             log,
@@ -737,6 +740,7 @@ impl Supervisor {
         let pid = child.id() as i32;
         {
             let mut st = self.lock();
+            st.stopped_by.remove(name);
             st.generation += 1;
             let generation = st.generation;
             st.run.insert(
@@ -801,7 +805,14 @@ impl Supervisor {
         let _ = OwnerLog::new(self.paths.agent_dir(name).join("stderr.log")).append(&stderr);
         self.record_usage(&rec, &result, 1);
         self.check_native_state(name, rec.harness);
-        let stopped = self.lock().run.get(name).is_some_and(|r| r.expected_exit);
+        // A stop request is remembered apart from the run, which `team_stop` may already have
+        // dropped by the time the process is gone.
+        let (stopped, stopped_by) = {
+            let mut st = self.lock();
+            let by = st.stopped_by.remove(name);
+            let expected = st.run.get(name).is_some_and(|r| r.expected_exit);
+            (by.is_some() || expected, by)
+        };
         if let Some(limit) = &result.usage_limit {
             let reply = hub(
                 &self.paths,
@@ -831,6 +842,11 @@ impl Supervisor {
         }
         let summary = if result.ok {
             result.text.clone()
+        } else if stopped {
+            format!(
+                "STOPPED by {} before it finished; it did not fail.",
+                stopped_by.as_deref().unwrap_or("the lab")
+            )
         } else {
             format!(
                 "FAILED: {}",
@@ -841,7 +857,13 @@ impl Supervisor {
             name,
             &format!(
                 "result ({}): {summary}",
-                if result.ok { "ok" } else { "failed" }
+                if result.ok {
+                    "ok"
+                } else if stopped {
+                    "stopped"
+                } else {
+                    "failed"
+                }
             ),
         );
         {
@@ -874,9 +896,15 @@ impl Supervisor {
         }
         if result.usage_limit.is_none() {
             let body = format!(
-                "Worker {name} ({}) finished {}:\n\n{summary}",
+                "Worker {name} ({}) {}:\n\n{summary}",
                 rec.role,
-                if result.ok { "ok" } else { "with a failure" }
+                if result.ok {
+                    "finished ok"
+                } else if stopped {
+                    "was stopped"
+                } else {
+                    "finished with a failure"
+                }
             );
             let _ = hub(
                 &self.paths,
@@ -1867,9 +1895,30 @@ impl Supervisor {
         wait(pid, Duration::from_secs(5));
     }
 
-    pub fn team_stop(self: &Arc<Self>, name: &str, done: bool) -> Result<(), String> {
-        if !self.lock().table.agents.contains_key(name) {
-            return Err(format!("no agent {name}"));
+    /// Stops an agent on `by`'s request; the stop is audited, and a worker's result names who
+    /// stopped it.
+    pub fn team_stop(self: &Arc<Self>, name: &str, done: bool, by: &str) -> Result<(), String> {
+        let (running, role) = {
+            let mut st = self.lock();
+            let Some(rec) = st.table.agents.get(name) else {
+                return Err(format!("no agent {name}"));
+            };
+            let (role, worker) = (rec.role, !rec.is_live());
+            let running = st.run.contains_key(name);
+            if running && worker {
+                st.stopped_by.insert(name.into(), by.into());
+            }
+            (running, role)
+        };
+        if running {
+            let _ = hub(
+                &self.paths,
+                &HubRequest::Audit {
+                    actor: by.into(),
+                    action: "agent_stop".into(),
+                    detail: serde_json::json!({"agent": name, "role": role.to_string()}),
+                },
+            );
         }
         let grace = Duration::from_secs(self.lock().settings.sessions.stop_grace_secs);
         self.stop_process(name, grace);
@@ -1915,7 +1964,7 @@ impl Supervisor {
             let _ = sup
                 .log
                 .append(&format!("{name}: project finished; stopping"));
-            let _ = sup.team_stop(&name, true);
+            let _ = sup.team_stop(&name, true, "df-init");
         });
     }
 

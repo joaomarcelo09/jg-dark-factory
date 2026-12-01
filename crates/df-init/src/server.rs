@@ -149,7 +149,7 @@ pub fn handle(sup: &Arc<Supervisor>, caller: &str, req: InitRequest) -> InitRepl
             sup.logs(&agent, lines.unwrap_or(200)).map(Value::String)
         }
         InitRequest::TeamStop { agent } => sup
-            .team_stop(&agent, false)
+            .team_stop(&agent, false, caller)
             .map(|_| json!({"stopped": agent})),
         InitRequest::TeamRestart { agent } => sup
             .team_restart(&agent)

@@ -89,10 +89,35 @@ fn team_commands_run_inside_the_container() {
     assert_eq!(code, Some(0), "{err}");
     let (out, _, _) = lab.inside(c, "dark-factory team status tester-1");
     assert!(out.contains("stopped"), "{out}");
-    // No host action besides the slot checks and the override report.
+    // The stop is reported as a stop by whoever asked, never as the worker failing.
+    lab.wait_for("the stop in the coordinator's mail", 20, || {
+        df_hub::mail::Mail::new(&lab.paths.dir)
+            .read(c)
+            .iter()
+            .any(|m| {
+                m.body.contains("Worker tester-1 (tester) was stopped")
+                    && m.body.contains("STOPPED by coordinator-toy")
+            })
+    });
+    assert_eq!(lab.agent_state("tester-1"), Some(AgentState::Stopped));
+    let (out, _, _) = lab.inside(c, "dark-factory team logs tester-1");
+    assert!(
+        out.contains("result (stopped): STOPPED by coordinator-toy") && !out.contains("FAILED"),
+        "{out}"
+    );
+    let audit = std::fs::read_to_string(lab.paths.dir.join("audit.jsonl")).unwrap();
+    assert!(
+        audit.lines().any(|l| l.contains(r#""action":"agent_stop""#)
+            && l.contains(r#""actor":"coordinator-toy""#)
+            && l.contains(r#""agent":"tester-1""#)),
+        "{audit}"
+    );
+    // No host action besides the slot checks, the override report and the stop.
     let actions: Vec<String> = audit_actions(&lab)[before..].to_vec();
     assert!(
-        actions.iter().all(|a| a == "slot" || a == "role_override"),
+        actions
+            .iter()
+            .all(|a| a == "slot" || a == "role_override" || a == "agent_stop"),
         "{actions:?}"
     );
     // The worker's result reached its Coordinator.
