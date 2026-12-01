@@ -370,6 +370,17 @@ impl Hub {
                 }
             }
             HubRequest::Roles => HubReply::ok(serde_json::to_value(self.roles()).unwrap()),
+            HubRequest::Models { harness, refresh } => {
+                match harness.parse::<df_core::roles::HarnessId>() {
+                    Ok(h) => {
+                        match crate::host::harness::models(h, &self.state.models_cache(), refresh) {
+                            Ok(list) => HubReply::ok(serde_json::to_value(&list).unwrap()),
+                            Err(e) => HubReply::err(e),
+                        }
+                    }
+                    Err(e) => HubReply::err(e.to_string()),
+                }
+            }
             HubRequest::Settings => HubReply::ok(serde_json::to_value(self.settings()).unwrap()),
             HubRequest::Status => HubReply::ok(
                 serde_json::to_value(&*self.status.lock().unwrap_or_else(|e| e.into_inner()))

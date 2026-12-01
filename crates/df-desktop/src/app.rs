@@ -49,7 +49,7 @@ pub enum Message {
     SetModel(Role, String),
     SetEffort(Role, String),
     SaveRoles,
-    RefreshModels,
+    RefreshModels(bool),
     ModelsLoaded(Vec<(HarnessId, Result<Vec<df_harness::Model>, String>)>),
     SetTheme(ThemeChoice),
     MemoryQuery(String),
@@ -120,7 +120,7 @@ impl App {
             last_scroll: None,
         };
         app.refresh();
-        (app, Task::done(Message::RefreshModels))
+        (app, Task::done(Message::RefreshModels(false)))
     }
 
     /// With `anchor_bottom`, relative offset 0.0 is the newest message.
@@ -231,13 +231,13 @@ impl App {
                     },
                 );
             }
-            Message::RefreshModels => {
+            Message::RefreshModels(force) => {
                 let cache = self.lab.state.models_cache();
                 let hs = self.settings.selectable_harnesses();
                 return Task::perform(
                     async move {
                         hs.into_iter()
-                            .map(|h| (h, crate::models(h, &cache)))
+                            .map(|h| (h, crate::models(h, &cache, force)))
                             .collect()
                     },
                     Message::ModelsLoaded,
@@ -680,27 +680,33 @@ impl App {
             let models = self.settings.models_for(s.harness);
             let mut efforts = vec!["default".to_string()];
             efforts.extend(self.settings.efforts_for(s.harness, &s.model));
-            c = c.push(
-                row![
-                    text(role.to_string()).width(120),
-                    pick_list(harnesses.clone(), Some(s.harness), move |h| {
-                        Message::SetHarness(role, h)
-                    })
-                    .width(160),
-                    pick_list(models, Some(s.model.clone()), move |m| Message::SetModel(
-                        role, m
+            let mut r = row![
+                text(role.to_string()).width(120),
+                pick_list(harnesses.clone(), Some(s.harness), move |h| {
+                    Message::SetHarness(role, h)
+                })
+                .width(160),
+                pick_list(models, Some(s.model.clone()), move |m| Message::SetModel(
+                    role, m
+                ))
+                .width(320),
+                pick_list(
+                    efforts,
+                    Some(s.effort.clone().unwrap_or_else(|| "default".into())),
+                    move |e| Message::SetEffort(role, e)
+                )
+                .width(120),
+            ];
+            if !self.settings.model_offered(role) {
+                r = r.push(
+                    text(format!(
+                        "{} is no longer offered by {}; pick another before saving.",
+                        s.model, s.harness
                     ))
-                    .width(320),
-                    pick_list(
-                        efforts,
-                        Some(s.effort.clone().unwrap_or_else(|| "default".into())),
-                        move |e| Message::SetEffort(role, e)
-                    )
-                    .width(120),
-                ]
-                .spacing(8)
-                .align_y(Alignment::Center),
-            );
+                    .size(12),
+                );
+            }
+            c = c.push(r.spacing(8).align_y(Alignment::Center));
         }
         c = c.push(
             row![
@@ -708,7 +714,7 @@ impl App {
                     .on_press(Message::SaveRoles)
                     .style(button::primary),
                 button("Refresh model lists")
-                    .on_press(Message::RefreshModels)
+                    .on_press(Message::RefreshModels(true))
                     .style(button::secondary)
             ]
             .spacing(8),

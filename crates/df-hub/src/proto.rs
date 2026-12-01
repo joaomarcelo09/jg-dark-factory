@@ -99,6 +99,12 @@ pub enum HubRequest {
     },
     /// The board.
     ProjectList,
+    /// A harness's model list, read by the supervisor inside the container. Served from the
+    /// host's model cache, past its TTL (always when `refresh`).
+    Models {
+        harness: String,
+        refresh: bool,
+    },
     Roles,
     Settings,
     Status,
