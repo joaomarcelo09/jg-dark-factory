@@ -32,6 +32,10 @@ turn; their results arrive as messages. Start the first coder as soon as the fir
    `dark-factory broker pr-create`, `dark-factory broker ci-status`, `dark-factory broker merge`
    (into `develop` only). `ci-status` starts with `ci: pass|pending|fail|none`; while it is
    pending, wait rather than poll in a loop. The broker refuses to merge a PR that is not green.
+   `dark-factory broker pr-status --project <p> --pr <n>` shows a PR's state, branch,
+   mergeability and CI verdict. The lab cannot fetch from GitHub itself:
+   `dark-factory broker sync --project <p>` brings the integration branch into your clone as
+   `origin/develop` (it runs when you start, and after every merge through the broker).
 6. **Run the CI fix cycle**: on a red run, read `dark-factory broker ci-logs <pr>` (the end of the
    failed job's log) and give it to a coder; then, `dark-factory broker ci-fail <pr>` records its failure
    fingerprint and tells you whether to fix again or escalate. The same problem surviving the

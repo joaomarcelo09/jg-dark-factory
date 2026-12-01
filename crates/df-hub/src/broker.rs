@@ -38,6 +38,15 @@ pub enum BrokerRequest {
         project: String,
         pr: u64,
     },
+    /// A pull request's state, branch, mergeability and CI verdict.
+    PrStatus {
+        project: String,
+        pr: u64,
+    },
+    /// Fetches the integration branch from GitHub into the host mirror the lab reads from.
+    Sync {
+        project: String,
+    },
 }
 
 impl BrokerRequest {
@@ -47,7 +56,9 @@ impl BrokerRequest {
             | BrokerRequest::PrCreate { project, .. }
             | BrokerRequest::PrMerge { project, .. }
             | BrokerRequest::CiStatus { project, .. }
-            | BrokerRequest::CiLogs { project, .. } => project,
+            | BrokerRequest::CiLogs { project, .. }
+            | BrokerRequest::PrStatus { project, .. }
+            | BrokerRequest::Sync { project } => project,
         }
     }
 }
@@ -165,6 +176,35 @@ impl Broker<'_> {
             )?;
         }
         Ok(m)
+    }
+
+    /// Fetches the integration branch from GitHub into the project's mirror; returns its commit.
+    fn fetch_integration(&self, project: &str, slug: &str) -> Result<String, String> {
+        let mirror = self.mirror(project)?.display().to_string();
+        let ib = &self.integration_branch;
+        let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        let fetch = s(&[
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-c",
+            "credential.helper=",
+            "-c",
+            "credential.helper=!gh auth git-credential",
+            "-C",
+            &mirror,
+            "fetch",
+            "--quiet",
+            "--no-tags",
+            &format!("https://github.com/{slug}.git"),
+            &format!("+refs/heads/{ib}:refs/heads/{ib}"),
+        ]);
+        self.runner.run(&self.mirrors_dir, "git", &fetch)?;
+        let sha = self.runner.run(
+            &self.mirrors_dir,
+            "git",
+            &s(&["-C", &mirror, "rev-parse", "--short", ib]),
+        )?;
+        Ok(sha.trim().to_string())
     }
 
     pub fn handle(&self, req: &BrokerRequest) -> BrokerReply {
@@ -309,30 +349,40 @@ impl Broker<'_> {
                     "--delete-branch",
                 ])?;
                 // The merged integration branch, into the host mirror the lab reads from.
-                let mirror = self.mirror(req.project())?;
-                let ib = &self.integration_branch;
-                let mut fetch = s(&[
-                    "-c",
-                    "core.hooksPath=/dev/null",
-                    "-c",
-                    "credential.helper=",
-                    "-c",
-                    "credential.helper=!gh auth git-credential",
-                    "-C",
-                ]);
-                fetch.extend(s(&[
-                    &mirror.display().to_string(),
-                    "fetch",
-                    "--quiet",
-                    "--no-tags",
-                    &format!("https://github.com/{slug}.git"),
-                    &format!("+refs/heads/{ib}:refs/heads/{ib}"),
-                ]));
-                let synced = match self.runner.run(&self.mirrors_dir, "git", &fetch) {
+                let synced = match self.fetch_integration(req.project(), &slug) {
                     Ok(_) => "mirror-synced: yes".to_string(),
                     Err(e) => format!("mirror-synced: no ({e})"),
                 };
                 Ok(format!("{out}\nmerged-branch: {}\n{synced}", head.trim()))
+            }
+            BrokerRequest::Sync { .. } => {
+                let sha = self.fetch_integration(req.project(), &slug)?;
+                Ok(format!(
+                    "mirror-synced: yes ({} at {sha})",
+                    self.integration_branch
+                ))
+            }
+            BrokerRequest::PrStatus { pr, .. } => {
+                let v: serde_json::Value = serde_json::from_str(&gh(&[
+                    "pr",
+                    "view",
+                    &pr.to_string(),
+                    "--json",
+                    "state,title,headRefName,baseRefName,mergeable,url,statusCheckRollup",
+                ])?)
+                .map_err(|e| format!("unreadable gh output: {e}"))?;
+                let f = |k: &str| v.get(k).and_then(serde_json::Value::as_str).unwrap_or("?");
+                let ci = ci_summary(&v.to_string())?;
+                Ok(format!(
+                    "pr: #{pr} {}\nstate: {}\nbranch: {} -> {}\nmergeable: {}\nurl: {}\n{}",
+                    f("title"),
+                    f("state"),
+                    f("headRefName"),
+                    f("baseRefName"),
+                    f("mergeable"),
+                    f("url"),
+                    ci.text
+                ))
             }
             BrokerRequest::CiStatus { pr, .. } => {
                 let ci = ci_summary(&gh(&[

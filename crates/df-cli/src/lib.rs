@@ -223,6 +223,18 @@ pub enum BrokerCmd {
         #[arg(long)]
         pr: u64,
     },
+    /// A pull request's state, branch, mergeability and CI verdict.
+    PrStatus {
+        #[arg(long)]
+        project: String,
+        #[arg(long)]
+        pr: u64,
+    },
+    /// Bring the integration branch from GitHub into the project's clone (origin/<branch>).
+    Sync {
+        #[arg(long)]
+        project: String,
+    },
     /// Record a red CI run (JSON, or @file); prints whether to fix again or escalate.
     CiFail {
         #[arg(long)]
