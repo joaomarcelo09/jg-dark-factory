@@ -381,6 +381,24 @@ impl Harness for OpenCode {
         }
         r
     }
+    fn oneshot_steps(&self, line: &str) -> Vec<String> {
+        let Ok(v) = serde_json::from_str::<Value>(line.trim()) else {
+            return Vec::new();
+        };
+        if v.get("type").and_then(Value::as_str) != Some("tool_use") {
+            return Vec::new();
+        }
+        let p = &v["part"];
+        let step = crate::step_line(
+            p.get("tool").and_then(Value::as_str).unwrap_or("tool"),
+            &p["state"]["input"],
+        );
+        if p.pointer("/state/status").and_then(Value::as_str) == Some("error") {
+            vec![format!("{step} (failed)")]
+        } else {
+            vec![step]
+        }
+    }
     fn detect_usage_limit(&self, text: &str) -> Option<UsageLimit> {
         limits::detect(text, chrono::Utc::now())
     }

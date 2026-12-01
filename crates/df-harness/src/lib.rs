@@ -280,6 +280,53 @@ impl HostRunner for RealRunner {
     }
 }
 
+/// The arguments that say most about a tool call, in order of preference.
+const STEP_KEYS: [&str; 15] = [
+    "command",
+    "CommandLine",
+    "cmd",
+    "file_path",
+    "filePath",
+    "path",
+    "Path",
+    "AbsolutePath",
+    "TargetFile",
+    "pattern",
+    "Pattern",
+    "query",
+    "Query",
+    "url",
+    "description",
+];
+
+/// Longest step line written to a transcript, in characters.
+const STEP_MAX: usize = 200;
+
+/// One transcript line for a tool call: the tool and its most telling argument, on one line,
+/// redacted and shortened.
+pub fn step_line(tool: &str, input: &serde_json::Value) -> String {
+    let arg = match input {
+        serde_json::Value::String(s) => s.clone(),
+        serde_json::Value::Null => String::new(),
+        v => STEP_KEYS
+            .iter()
+            .find_map(|k| v.get(*k).and_then(serde_json::Value::as_str))
+            .map_or_else(|| v.to_string(), str::to_string),
+    };
+    let arg = arg.split_whitespace().collect::<Vec<_>>().join(" ");
+    let line = if arg.is_empty() {
+        tool.to_string()
+    } else {
+        format!("{tool}: {arg}")
+    };
+    let line = df_core::redact::redact(&line);
+    if line.chars().count() > STEP_MAX {
+        format!("{}…", line.chars().take(STEP_MAX).collect::<String>())
+    } else {
+        line
+    }
+}
+
 /// The adapter interface every harness implements.
 pub trait Harness: Send + Sync {
     fn id(&self) -> HarnessId;
@@ -321,6 +368,12 @@ pub trait Harness: Send + Sync {
     /// The one-shot command (workers). The prompt is the worker's brief.
     fn oneshot_command(&self, profile: &LabProfile, launch: &Launch, prompt: &str) -> CommandSpec;
     fn parse_oneshot(&self, stdout: &str, stderr: &str, exit_code: Option<i32>) -> TurnResult;
+    /// The steps (tool calls) one line of a one-shot run's output reports, one short line each.
+    /// The Dark Factory writes them to the worker's transcript as they happen, so the one who
+    /// started the worker can tell a working worker from a stuck one. The model never sees them.
+    fn oneshot_steps(&self, _line: &str) -> Vec<String> {
+        Vec::new()
+    }
     /// Recognizes this harness's "plan limit reached" error.
     fn detect_usage_limit(&self, text: &str) -> Option<UsageLimit>;
     /// The argv words that put the harness in full-allow mode, for each mode.

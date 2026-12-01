@@ -303,5 +303,13 @@ fn main() {
         std::process::exit(1);
     }
     let (reply, ctx) = answer(&[], &prompt);
+    // A streamed one-shot run reports its tool calls before the result, as the real CLI does.
+    if arg_after(&args, "--output-format").as_deref() == Some("stream-json") {
+        let _ = writeln!(
+            out,
+            "{}",
+            json!({"type": "assistant", "session_id": session, "message": {"role": "assistant", "content": [{"type": "tool_use", "id": "toolu_fake", "name": "Bash", "input": {"command": "ls", "description": "List files"}}]}})
+        );
+    }
     let _ = writeln!(out, "{}", result(&reply, &session, ctx, started, false));
 }
