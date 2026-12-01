@@ -176,6 +176,7 @@ pub fn parse_result(v: &Value) -> TurnResult {
         context_tokens: context_of(&usage),
         usage_limit,
         login_problem: None,
+        effort_rejected: false,
     }
 }
 

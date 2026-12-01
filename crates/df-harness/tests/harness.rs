@@ -231,6 +231,23 @@ fn a_step_line_is_one_short_redacted_line() {
 }
 
 #[test]
+fn opencode_flags_an_effort_the_model_does_not_have() {
+    let h = adapter(HarnessId::OpenCode);
+    let r = h.parse_oneshot(
+        &fixture(HarnessId::OpenCode, "variant-unavailable.jsonl"),
+        "",
+        Some(1),
+    );
+    assert!(!r.ok && r.effort_rejected, "{r:?}");
+    assert!(r.usage_limit.is_none(), "{r:?}");
+    // Any other failure is not taken for a refused effort.
+    let r = h.parse_oneshot("", "connection reset", Some(1));
+    assert!(!r.ok && !r.effort_rejected, "{r:?}");
+    let r = h.parse_oneshot(&fixture(HarnessId::OpenCode, "oneshot.jsonl"), "", Some(0));
+    assert!(r.ok && !r.effort_rejected, "{r:?}");
+}
+
+#[test]
 fn conformance_one_shot_parses_recorded_results() {
     let cases = [
         (HarnessId::ClaudeCode, "oneshot.json"),

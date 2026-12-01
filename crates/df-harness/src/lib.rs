@@ -166,6 +166,9 @@ pub struct TurnResult {
     /// (`codex login status` can claim "Logged in" while this is what a real turn sees).
     #[serde(default)]
     pub login_problem: Option<String>,
+    /// The model has no such effort level: the run never started, and runs again without one.
+    #[serde(default)]
+    pub effort_rejected: bool,
 }
 
 /// Plan utilization reported by the harness itself (Claude Code's `rate_limit_event`,
