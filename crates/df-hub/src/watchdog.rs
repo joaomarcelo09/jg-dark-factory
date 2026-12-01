@@ -36,7 +36,6 @@ pub struct Inputs {
     pub now: DateTime<Utc>,
     pub heartbeat: Option<DateTime<Utc>>,
     pub orchestrator_alive: bool,
-    pub paused_for_usage: bool,
     pub lab_running: bool,
 }
 
@@ -47,7 +46,7 @@ pub fn decide(s: &Settings, st: &mut WatchdogState, i: &Inputs) -> Action {
     let stale = i
         .heartbeat
         .is_none_or(|h| i.now - h > Duration::minutes(s.heartbeat_stale_mins as i64));
-    if i.paused_for_usage || (i.orchestrator_alive && !stale) {
+    if i.orchestrator_alive && !stale {
         *st = WatchdogState::default();
         return Action::Healthy;
     }

@@ -5,7 +5,6 @@ use chrono::{DateTime, Utc};
 use df_core::paths::{LabPaths, StatePaths};
 use df_core::settings::LabSettings;
 use df_core::status::{AgentState, LabState, LabStatus};
-use df_hub::control::{Control, PauseKind};
 use df_hub::mail::{Kind, Mail};
 use df_hub::watchdog::{Action, Inputs, WatchdogState, decide};
 use df_init::proto::{InitRequest, TeamStart};
@@ -30,7 +29,6 @@ pub fn check(state: &StatePaths, lab: &LabPaths, in_daemon: bool) -> Result<Acti
         crate::host::lab::start(state, &lab.name, std::time::Duration::from_secs(60))?;
         return Ok(Action::Wake { attempt: 0 });
     }
-    let control = Control::load(&lab.dir);
     let now = Utc::now();
     let orch = status.agent("orchestrator");
     let inputs = Inputs {
@@ -41,10 +39,6 @@ pub fn check(state: &StatePaths, lab: &LabPaths, in_daemon: bool) -> Result<Acti
             .and_then(|h| DateTime::parse_from_rfc3339(h).ok())
             .map(|h| h.with_timezone(&Utc)),
         orchestrator_alive: orch.is_some_and(|a| a.state.is_alive() && a.state != AgentState::Hung),
-        paused_for_usage: control
-            .pauses
-            .iter()
-            .any(|p| p.kind == PauseKind::UsageLimit && p.until.is_some_and(|u| u > now)),
         lab_running: matches!(
             status.state,
             LabState::Running | LabState::PausedUntil | LabState::Paused

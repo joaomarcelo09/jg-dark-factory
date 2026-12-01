@@ -202,15 +202,16 @@ The repository `jg-dark-factory` is a Rust workspace with these parts:
     2. **Watchdog that runs**: a systemd user timer runs `dark-factory watchdog check` every
        2 hours, and the host triggers a check at once when the Orchestrator heartbeat is older than
        15 minutes. On "wake", it starts the wake-up worker in the container: at most 3 attempts in
-       a row, 10 minutes apart, then it escalates to the user. A usage-limit pause is not a fall.
+       a row, 10 minutes apart, then it escalates to the user.
     3. **Plan usage limits**: detect each harness's usage-limit error in a turn or worker result
-       and read the reset time when it is given. Then pause new work (no failure, no retry storm),
-       park the interrupted work, and resume it about 2 minutes after the reset. The desktop shows
-       "Paused until HH:MM". The exact format of each harness's limit message is confirmed in a
-       first spike and covered by a fixture test.
+       and read the reset time when it is given. The turn or worker fails with the limit named,
+       so the Orchestrator or the Coordinator decides whether to wait or move the work to another
+       harness. The lab does not pause or park work for it: pausing on limits was removed because
+       its estimates paused the lab while the plans still had room, and will be redesigned. The
+       exact format of each harness's limit message is covered by a fixture test.
     4. **Usage tracking**: record tokens, turns and duration per role, team, project and day from
-       every result into the usage meter, per harness. Above 80% of the estimated window, run fewer
-       workers and prefer cheaper models; above 95%, start no new work until the reset.
+       every result into the usage meter, per harness. The meter only reports; it does not limit
+       how many workers run.
     5. **Escalation rules**: a written policy of what the Orchestrator and the Coordinators decide
        alone and what the Orchestrator must ask the user. It asks for: an ambiguous or
        contradictory spec, a CI problem that the same-problem limit below gives up on, a budget or
@@ -340,7 +341,7 @@ The repository `jg-dark-factory` is a Rust workspace with these parts:
 - A killed lab leaves no blocker: after `kill -9` of the host service, `df-init` and every agent, the next `dark-factory lab start` starts normally. `cargo test -p df-sandbox --test recovery` covers leftover runtime state (init state, cgroup, sockets) whose owner is dead, which is reclaimed. A live init, a socket with a listener, a non-socket file and an unreadable state file are all refused, and no lab file is ever deleted by start.
 - Stop stops every agent and keeps the lab: `dark-factory lab stop` ends with status `stopped` and no error; afterwards no agent or `df-init` process is left (`pgrep -f df-init` finds nothing), and the next `lab start` resumes the Orchestrator and every Coordinator that was running, on their saved sessions: `cargo test -p df-cli stop_keeps_the_lab`.
 - Coordinators run their team inside the container: a Coordinator starts a coder on a chosen harness and model with `dark-factory team start`, sends it a message, reads its result and stops it, with no host action other than the slot check; `team status` shows it at each step: `cargo test -p df-cli team_commands` and `scripts/live-team.sh`.
-- The host still holds the limits: `team start` is refused while the lab is paused for a usage limit, beyond the agent slot limit, or after the kill switch, with the reason: `cargo test -p df-cli team_start_limits`.
+- The host still holds the limits: `team start` is refused while the lab is paused (by the user or for low disk), beyond the agent slot limit, or after the kill switch, with the reason: `cargo test -p df-cli team_start_limits`.
 - Agents outlive their Coordinator: killing a Coordinator leaves its workers running, and the restarted Coordinator (same session) sees them in `team status` and receives their results: `cargo test -p df-cli workers_survive_coordinator_restart`.
 - Every agent can see every project, and starts where its Coordinator points it: a worker started with `--project p --worktree w` runs with its working directory in that worktree and can read other projects under `/lab/projects`: `cargo test -p df-sandbox --test shared_lab`.
 - Each agent has its own durable home: `/lab/home/<agent>` holds its session store and links its harness login read-only, and it survives Stop and a crash: `cargo test -p df-sandbox --test agent_home`.
@@ -364,13 +365,13 @@ The repository `jg-dark-factory` is a Rust workspace with these parts:
 - A long conversation is handed over: past the configured context limit, the agent writes a handover summary and a fresh session starts from it, and the user's earlier facts are still known: `cargo test -p df-cli session_handover`.
 - The lab starts by itself: after `systemctl --user enable --now dark-factory.service` and a reboot, `systemctl --user is-active dark-factory.service` prints `active` and the Orchestrator is `idle` with nobody pressing Start; killing the host service gets it restarted within 30 seconds.
 - The watchdog runs on its own: `systemctl --user list-timers dark-factory-watchdog.timer` shows the 2-hour timer, and after the Orchestrator is killed and left down, the heartbeat check starts the wake-up worker and the Orchestrator is back without user action: `cargo test -p df-cli watchdog_recovers` and `scripts/autonomy.sh orchestrator-down`.
-- A plan usage limit pauses and resumes the lab: when a result carries a harness's usage-limit error, on any of the four harnesses, the lab state becomes `paused_until` with the reset time, no turn is retried before it, and the parked work resumes after it: `cargo test -p df-cli usage_limit_pause` (with a recorded limit message as a fixture) and `scripts/autonomy.sh usage-limit`.
-- Usage is tracked from real results: after a turn, `dark-factory usage` shows its tokens and duration under its harness, role, team and project, and the 80% and 95% thresholds change how many workers run: `cargo test -p df-hub usage_throttle`.
+- A plan usage limit fails the turn without pausing the lab: when a result carries a harness's usage-limit error, the turn fails with the limit named and the lab keeps running: `cargo test -p df-cli a_usage_limit_fails_the_turn` and `scripts/autonomy.sh usage-limit`.
+- Usage is tracked from real results: after a turn, `dark-factory usage` shows its tokens and duration under its harness, role, team and project: `cargo test -p df-hub usage_report`.
 - CI failures count per problem: three red runs with three different fingerprints never ask the user; three red runs with the same fingerprint do, with the fingerprint and logs; the per-PR backstop stops the run when configured: `cargo test -p df-hub ci_fingerprint` and `cargo test -p df-hub ci_same_problem_limit`.
 - Escalations reach the user and do not stop unrelated work: a question from the Orchestrator shows a desktop notification and a chat message, and other teams keep working: `cargo test -p df-cli escalation`.
 - A daily summary is posted to the chat with delivered, in-progress and blocked work and usage spent per harness: `cargo test -p df-cli daily_summary`.
 - Self-protection works: below 5 GiB free the lab pauses with a clear reason, and merged worktrees and their build output are removed: `cargo test -p df-cli disk_guard` and `cargo test -p df-cli worktree_cleanup`.
-- An unattended day passes: `scripts/autonomy.sh unattended-day` queues a spec, simulates a usage limit, kills a Coordinator and then the Orchestrator mid-turn, and restarts the service, and the run still ends `delivered` with no manual step.
+- An unattended day passes: `scripts/autonomy.sh unattended-day` queues a spec, kills a Coordinator and then the Orchestrator mid-turn, and restarts the service, and the run still ends `delivered` with no manual step.
 - Every harness passes the same conformance suite (detection, login check, model list, live mode with resume, one-shot mode, result parsing and usage-limit fixtures): `cargo test -p df-harness conformance`, and `scripts/live-harness.sh <claude|opencode|agy|codex>` runs one real one-shot job and a two-message live session on each installed harness.
 - Model lists come from the harness: Settings offers, for each harness, the models its CLI reports (Claude Code: its aliases; OpenCode: the `opencode-go/...` models of the Go plan), and `dark-factory models <harness>` prints the same list. A model outside the user's plans is not offered: `cargo test -p df-harness model_list`.
 - Any harness can lead: with the Orchestrator, and then a Coordinator, set to each of the four harnesses in turn, it keeps one live session across 3 messages and remembers a fact from the first message: `scripts/live-harness.sh --lead <harness>`.

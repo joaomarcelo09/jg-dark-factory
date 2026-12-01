@@ -9,7 +9,7 @@ use df_hub::broker::{Broker, BrokerRequest, Runner};
 use df_hub::ci::{CiRun, CiTracker, Verdict, fingerprint};
 use df_hub::control::{Control, SlotAnswer};
 use df_hub::mail::{Kind, Mail};
-use df_hub::usage::{ReportedRate, Throttle, UsageMeter, UsageRecord, max_workers};
+use df_hub::usage::{UsageMeter, UsageRecord};
 use df_hub::watchdog::{Action, Inputs, WatchdogState, decide};
 
 // ---------------------------------------------------------------- usage
@@ -30,62 +30,7 @@ fn rec(h: HarnessId, tokens: u64, ts: chrono::DateTime<Utc>) -> UsageRecord {
 }
 
 #[test]
-fn usage_throttle_thresholds_change_how_many_workers_run() {
-    let dir = tempfile::tempdir().unwrap();
-    let meter = UsageMeter::new(dir.path().join("usage.jsonl"));
-    let mut s = UsageSettings::default();
-    s.window_tokens.insert("claude-code".into(), 1000);
-    let now = Utc::now();
-    assert_eq!(
-        meter.throttle(HarnessId::ClaudeCode, &s, now),
-        Throttle::Normal
-    );
-    assert_eq!(max_workers(Throttle::Normal, 6), 6);
-    meter.record(&rec(HarnessId::ClaudeCode, 810, now)).unwrap();
-    assert_eq!(
-        meter.throttle(HarnessId::ClaudeCode, &s, now),
-        Throttle::Reduced
-    );
-    assert_eq!(max_workers(Throttle::Reduced, 6), 3);
-    meter.record(&rec(HarnessId::ClaudeCode, 150, now)).unwrap();
-    assert_eq!(
-        meter.throttle(HarnessId::ClaudeCode, &s, now),
-        Throttle::Stopped
-    );
-    assert_eq!(max_workers(Throttle::Stopped, 6), 0);
-    // Other harnesses are metered separately, and old records leave the window.
-    assert_eq!(
-        meter.throttle(HarnessId::OpenCode, &s, now),
-        Throttle::Normal
-    );
-    assert_eq!(
-        meter.throttle(HarnessId::ClaudeCode, &s, now + Duration::hours(6)),
-        Throttle::Normal
-    );
-}
-
-#[test]
-fn usage_throttle_prefers_the_harness_reported_utilization() {
-    let dir = tempfile::tempdir().unwrap();
-    let meter = UsageMeter::new(dir.path().join("usage.jsonl"));
-    let s = UsageSettings::default();
-    let now = Utc::now();
-    meter
-        .record_rate(ReportedRate {
-            harness: HarnessId::ClaudeCode,
-            utilization: 0.97,
-            resets_at: Some((now + Duration::hours(1)).timestamp()),
-            ts: now,
-        })
-        .unwrap();
-    assert_eq!(
-        meter.throttle(HarnessId::ClaudeCode, &s, now),
-        Throttle::Stopped
-    );
-}
-
-#[test]
-fn usage_throttle_report_groups_by_harness_role_team_project_and_day() {
+fn usage_report_groups_by_harness_role_team_project_and_day() {
     let dir = tempfile::tempdir().unwrap();
     let meter = UsageMeter::new(dir.path().join("usage.jsonl"));
     let now = Utc::now();
@@ -239,23 +184,19 @@ fn control_slot_refuses_with_reasons() {
         SlotAnswer::Refused { reason } => assert!(reason.contains("slot limit"), "{reason}"),
         a => panic!("{a:?}"),
     }
-    let until = c.pause_for_limit(
-        "claude-code",
-        Some(now + Duration::hours(2)),
-        "limit reached",
-        120,
-        now,
-    );
-    assert_eq!(until, now + Duration::hours(2) + Duration::seconds(120));
+    // A pause tied to a harness only blocks that harness.
+    let until = now + Duration::hours(2);
+    c.pauses.push(df_hub::control::Pause {
+        kind: df_hub::control::PauseKind::User,
+        reason: "paused by the user".into(),
+        until: Some(until),
+        harness: Some("claude-code".into()),
+    });
     match c.slot("claude-code", 0, 2, now) {
         SlotAnswer::Refused { reason } => assert!(reason.contains("paused until"), "{reason}"),
         a => panic!("{a:?}"),
     }
-    assert_eq!(
-        c.slot("opencode", 0, 2, now),
-        SlotAnswer::Granted,
-        "a limit on one plan does not stop another"
-    );
+    assert_eq!(c.slot("opencode", 0, 2, now), SlotAnswer::Granted);
     assert_eq!(
         c.slot("claude-code", 0, 2, until + Duration::seconds(1)),
         SlotAnswer::Granted
@@ -269,7 +210,7 @@ fn control_slot_refuses_with_reasons() {
 // ---------------------------------------------------------------- watchdog
 
 #[test]
-fn watchdog_wakes_three_times_then_escalates_and_ignores_usage_pauses() {
+fn watchdog_wakes_three_times_then_escalates() {
     let s = WatchdogSettings::default();
     let mut st = WatchdogState::default();
     let t0 = Utc::now();
@@ -277,7 +218,6 @@ fn watchdog_wakes_three_times_then_escalates_and_ignores_usage_pauses() {
         now,
         heartbeat: Some(t0 - Duration::minutes(30)),
         orchestrator_alive: false,
-        paused_for_usage: false,
         lab_running: true,
     };
     assert_eq!(decide(&s, &mut st, &down(t0)), Action::Wake { attempt: 1 });
@@ -297,12 +237,6 @@ fn watchdog_wakes_three_times_then_escalates_and_ignores_usage_pauses() {
         decide(&s, &mut st, &down(t0 + Duration::minutes(30))),
         Action::Escalate { .. }
     ));
-    let mut st = WatchdogState::default();
-    let paused = Inputs {
-        paused_for_usage: true,
-        ..down(t0)
-    };
-    assert_eq!(decide(&s, &mut st, &paused), Action::Healthy);
     let fresh = Inputs {
         heartbeat: Some(t0),
         orchestrator_alive: true,
@@ -582,4 +516,19 @@ fn ci_summary_reads_check_runs_and_statuses() {
         Some(("11".into(), None))
     );
     assert_eq!(run_and_job("https://dashboard.gitguardian.com"), None);
+}
+
+#[test]
+fn control_drops_old_usage_limit_pauses_on_load() {
+    // A control.json written before the lab stopped pausing for usage limits.
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        Control::path(dir.path()),
+        r#"{"pauses":[{"kind":"usage_limit","reason":"opencode usage limit reached","until":"2099-01-01T00:00:00Z","harness":"opencode"},{"kind":"user","reason":"paused by the user","until":null}],"killed":true,"parked":[{"agent":"coder-30","message":"worker:coder-30","parked_at":"2026-12-01T11:27:07Z"}]}"#,
+    )
+    .unwrap();
+    let c = Control::load(dir.path());
+    assert!(c.killed);
+    assert_eq!(c.pauses.len(), 1);
+    assert_eq!(c.pauses[0].kind, df_hub::control::PauseKind::User);
 }

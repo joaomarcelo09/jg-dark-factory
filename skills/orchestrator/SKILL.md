@@ -82,5 +82,7 @@ While a question waits, keep every other team working on what the question does 
 
 ## Limits
 
-Respect `paused` and usage limits: when `team start` is refused, do not retry in a loop; the lab
-resumes parked work by itself. Never merge into `main`: only into the integration branch.
+Respect `paused`: when `team start` is refused, do not retry in a loop. The lab does not pause
+for plan usage limits: a worker or turn that hits one fails with "the harness reported a usage
+limit" (and the reset time when known). Decide yourself: wait for the reset, or move the work to
+a role on another harness. Never merge into `main`: only into the integration branch.

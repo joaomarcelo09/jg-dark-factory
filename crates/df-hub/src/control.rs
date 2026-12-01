@@ -1,17 +1,20 @@
-//! Lab control on the host: pause (usage limit, low disk, user), the kill switch, the agent slot
-//! limit and the parked-work queue. `df-init` asks here before starting any agent.
+//! Lab control on the host: pause (low disk, user), the kill switch and the agent slot limit.
+//! `df-init` asks here before starting any agent. The lab does not pause for plan usage limits.
 
 use std::path::{Path, PathBuf};
 
-use chrono::{DateTime, Duration, Utc};
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PauseKind {
+    /// No longer set: the lab does not pause for plan usage limits. Kept so an older
+    /// `control.json` still loads; such pauses are dropped on load.
     UsageLimit,
     LowDisk,
     User,
+    /// No longer set, like `UsageLimit`.
     UsageThreshold,
 }
 
@@ -25,23 +28,12 @@ pub struct Pause {
     pub harness: Option<String>,
 }
 
-/// Work interrupted by a pause, resumed after it ends.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Parked {
-    pub agent: String,
-    /// The message to deliver again when the lab resumes.
-    pub message: String,
-    pub parked_at: DateTime<Utc>,
-}
-
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Control {
     #[serde(default)]
     pub pauses: Vec<Pause>,
     #[serde(default)]
     pub killed: bool,
-    #[serde(default)]
-    pub parked: Vec<Parked>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -58,7 +50,13 @@ impl Control {
     pub fn load(lab_dir: &Path) -> Control {
         std::fs::read(Self::path(lab_dir))
             .ok()
-            .and_then(|b| serde_json::from_slice(&b).ok())
+            .and_then(|b| serde_json::from_slice::<Control>(&b).ok())
+            .map(|mut c| {
+                c.pauses.retain(|p| {
+                    !matches!(p.kind, PauseKind::UsageLimit | PauseKind::UsageThreshold)
+                });
+                c
+            })
             .unwrap_or_default()
     }
     pub fn save(&self, lab_dir: &Path) -> std::io::Result<()> {
@@ -77,46 +75,6 @@ impl Control {
             .iter()
             .filter(|p| p.until.is_none_or(|u| u > now))
             .max_by_key(|p| p.until.unwrap_or(DateTime::<Utc>::MAX_UTC))
-    }
-
-    /// Pauses for a usage limit until `reset` plus the resume delay (about 2 minutes). Without a
-    /// reset time, waits one hour and checks again. Repeated limits never shorten a pause.
-    pub fn pause_for_limit(
-        &mut self,
-        harness: &str,
-        reset: Option<DateTime<Utc>>,
-        message: &str,
-        resume_after_secs: u64,
-        now: DateTime<Utc>,
-    ) -> DateTime<Utc> {
-        let until =
-            reset.unwrap_or(now + Duration::hours(1)) + Duration::seconds(resume_after_secs as i64);
-        let reason = format!(
-            "{harness} usage limit reached: {}",
-            df_core::redact::redact(message)
-                .chars()
-                .take(200)
-                .collect::<String>()
-        );
-        if let Some(p) = self
-            .pauses
-            .iter_mut()
-            .find(|p| p.kind == PauseKind::UsageLimit && p.harness.as_deref() == Some(harness))
-        {
-            if p.until.is_some_and(|u| u >= until) {
-                return p.until.unwrap();
-            }
-            p.until = Some(until);
-            p.reason = reason;
-        } else {
-            self.pauses.push(Pause {
-                kind: PauseKind::UsageLimit,
-                reason,
-                until: Some(until),
-                harness: Some(harness.into()),
-            });
-        }
-        until
     }
 
     pub fn set_pause(&mut self, kind: PauseKind, reason: &str, until: Option<DateTime<Utc>>) {
@@ -170,24 +128,5 @@ impl Control {
             };
         }
         SlotAnswer::Granted
-    }
-
-    pub fn park(&mut self, agent: &str, message: &str, now: DateTime<Utc>) {
-        if !self
-            .parked
-            .iter()
-            .any(|p| p.agent == agent && p.message == message)
-        {
-            self.parked.push(Parked {
-                agent: agent.into(),
-                message: message.into(),
-                parked_at: now,
-            });
-        }
-    }
-
-    /// Parked work whose harness pause is over.
-    pub fn take_parked(&mut self) -> Vec<Parked> {
-        std::mem::take(&mut self.parked)
     }
 }

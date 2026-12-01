@@ -13,7 +13,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use chrono::{DateTime, Utc};
+use chrono::Utc;
 use df_core::fsutil::OwnerLog;
 use df_core::roles::{HarnessId, Role, RolesConfig};
 use df_core::settings::LabSettings;
@@ -108,7 +108,6 @@ struct State {
     roles: RolesConfig,
     profile: LabProfile,
     stopping: bool,
-    pause_until: Option<DateTime<Utc>>,
     generation: u64,
     dirty: bool,
     seen_mail: BTreeMap<String, Vec<String>>,
@@ -153,7 +152,6 @@ impl Supervisor {
                 roles,
                 profile,
                 stopping: false,
-                pause_until: None,
                 generation: 0,
                 dirty: true,
                 seen_mail: BTreeMap::new(),
@@ -828,19 +826,7 @@ impl Supervisor {
                 Err(e) => self.note(&format!("{name}: could not run again without effort: {e}")),
             }
         }
-        if let Some(limit) = &result.usage_limit {
-            let reply = hub(
-                &self.paths,
-                &HubRequest::UsageLimit {
-                    harness: rec.harness.as_str().into(),
-                    agent: name.into(),
-                    resets_at: limit.resets_at.map(|t| t.timestamp()),
-                    message: limit.message.clone(),
-                    parked_message: Some(format!("worker:{name}")),
-                },
-            );
-            self.apply_pause(&reply);
-        } else if !result.ok && !stopped {
+        if !result.ok && !stopped {
             let detail = result
                 .login_problem
                 .clone()
@@ -864,7 +850,8 @@ impl Supervisor {
             )
         } else {
             format!(
-                "FAILED: {}",
+                "FAILED: {}{}",
+                limit_note(result.usage_limit.as_ref()),
                 result.login_problem.or(result.error).unwrap_or_default()
             )
         };
@@ -898,8 +885,7 @@ impl Supervisor {
             }
             st.dirty = true;
         }
-        if result.usage_limit.is_none()
-            && !stopped
+        if !stopped
             && self
                 .lock()
                 .followups
@@ -909,7 +895,7 @@ impl Supervisor {
         {
             self.note(&format!("{name}: follow-up could not start: {e}"));
         }
-        if result.usage_limit.is_none() {
+        {
             let body = format!(
                 "Worker {name} ({}) {}:\n\n{summary}",
                 rec.role,
@@ -1089,17 +1075,6 @@ impl Supervisor {
         self.publish();
     }
 
-    fn apply_pause(&self, reply: &HubReply) {
-        if let Some(until) = reply
-            .data
-            .get("until")
-            .and_then(|u| u.as_str())
-            .and_then(|u| DateTime::parse_from_rfc3339(u).ok())
-        {
-            self.lock().pause_until = Some(until.with_timezone(&Utc));
-        }
-    }
-
     // ------------------------------------------------------------------ live session I/O
 
     fn watch(self: &Arc<Self>, name: &str, generation: u64, mut child: std::process::Child) {
@@ -1264,33 +1239,16 @@ impl Supervisor {
                 r.text.chars().take(2000).collect::<String>()
             ),
         );
-        // A plan usage limit: pause new work, park the message (it stays unacknowledged and is
-        // delivered again after the reset), never retry before it.
-        if let Some(limit) = &r.usage_limit {
-            let reply = hub(
-                &self.paths,
-                &HubRequest::UsageLimit {
-                    harness: rec.harness.as_str().into(),
-                    agent: name.into(),
-                    resets_at: limit.resets_at.map(|t| t.timestamp()),
-                    message: limit.message.clone(),
-                    parked_message: Some(d.text.clone()),
-                },
-            );
-            self.apply_pause(&reply);
-            if let Some(rt) = self.lock().run.get_mut(name) {
-                rt.queue.push_front(d);
-            }
-            self.publish();
-            return;
-        }
         if !r.ok {
             // A login problem is reported as such, with the harness's own reason.
-            let detail = r
-                .login_problem
-                .clone()
-                .or_else(|| r.error.clone())
-                .unwrap_or_else(|| "no reason given".into());
+            let detail = format!(
+                "{}{}",
+                limit_note(r.usage_limit.as_ref()),
+                r.login_problem
+                    .clone()
+                    .or_else(|| r.error.clone())
+                    .unwrap_or_else(|| "no reason given".into())
+            );
             let _ = hub(
                 &self.paths,
                 &HubRequest::TurnFailed {
@@ -1596,17 +1554,6 @@ impl Supervisor {
         if st.stopping {
             return;
         }
-        let paused = st.pause_until.is_some_and(|u| u > Utc::now());
-        if paused {
-            return;
-        }
-        if st.pause_until.take().is_some() {
-            // The pause just ended: have the host update the lab status before work resumes,
-            // so nothing is answered while the status still reads paused.
-            drop(st);
-            let _ = hub(&self.paths, &HubRequest::Heartbeat);
-            st = self.lock();
-        }
         let names: Vec<String> = st.run.keys().cloned().collect();
         for name in names {
             let Some(rt) = st.run.get_mut(&name) else {
@@ -1814,26 +1761,6 @@ impl Supervisor {
         };
         if alive {
             let _ = hub(&self.paths, &HubRequest::Heartbeat);
-        }
-    }
-
-    /// Restarts parked workers whose pause is over.
-    pub fn resume_parked(self: &Arc<Self>) {
-        if self.lock().pause_until.is_some_and(|u| u > Utc::now()) {
-            return;
-        }
-        let reply = hub(&self.paths, &HubRequest::TakeParked);
-        let Ok(items) = serde_json::from_value::<Vec<df_hub::control::Parked>>(reply.data) else {
-            return;
-        };
-        for p in items {
-            if p.message.starts_with("worker:") {
-                let name = p.agent.clone();
-                let ok = self.lock().table.agents.contains_key(&name);
-                if ok && let Err(e) = self.start_worker(&name) {
-                    self.note(&format!("parked worker {name} could not resume: {e}"));
-                }
-            }
         }
     }
 
@@ -2260,4 +2187,18 @@ fn default_model(h: HarnessId) -> String {
         HarnessId::Codex => "gpt-5.4-mini",
     }
     .into()
+}
+
+/// Names a plan usage limit the harness reported, so whoever reads the failure knows the turn
+/// hit the plan's limit. The lab does not pause or retry for it: the reader decides.
+fn limit_note(limit: Option<&df_harness::UsageLimit>) -> String {
+    limit.map_or_else(String::new, |l| {
+        let reset = l.resets_at.map_or_else(String::new, |t| {
+            format!(
+                ", resets at {}",
+                t.with_timezone(&chrono::Local).format("%H:%M")
+            )
+        });
+        format!("the harness reported a usage limit{reset}; the lab does not pause for it. ")
+    })
 }

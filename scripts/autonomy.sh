@@ -2,7 +2,7 @@
 # Autonomy scenarios on the real service and container (fake harness: deterministic, no usage).
 #   autonomy.sh unattended-day      usage limit, kills mid-turn, service restart: still delivered
 #   autonomy.sh orchestrator-down   the Orchestrator killed and left down; the watchdog brings it back
-#   autonomy.sh usage-limit         paused_until with the reset time, no retry before it, resumed after
+#   autonomy.sh usage-limit         a usage limit fails the turn and does not pause the lab
 #   autonomy.sh reboot [--verify]   enable the systemd service; after a reboot, --verify checks it
 source "$(dirname "$0")/lib.sh"
 case "${1:?scenario}" in
@@ -14,7 +14,7 @@ orchestrator-down)
   cargo test --manifest-path "$REPO/Cargo.toml" -p df-cli --test autonomy watchdog_recovers -- --nocapture | tail -3
   ;;
 usage-limit)
-  cargo test --manifest-path "$REPO/Cargo.toml" -p df-cli --test autonomy usage_limit_pause -- --nocapture | tail -3
+  cargo test --manifest-path "$REPO/Cargo.toml" -p df-cli --test autonomy a_usage_limit_fails_the_turn -- --nocapture | tail -3
   ;;
 reboot)
   if [[ "${2:-}" == --verify ]]; then

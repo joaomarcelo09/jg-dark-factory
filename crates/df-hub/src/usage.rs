@@ -1,12 +1,11 @@
 //! The usage meter: tokens, turns and duration per harness, role, team, project and day, from
-//! every turn and worker result. Above 80% of a harness's estimated window the lab runs fewer
-//! workers and prefers cheaper models; above 95% it starts no new work until the reset.
+//! every turn and worker result. It only reports: the lab does not pause or limit work by it.
 
 use std::collections::BTreeMap;
 use std::fs::OpenOptions;
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::fs::OpenOptionsExt;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use chrono::{DateTime, Duration, Utc};
 use df_core::roles::{HarnessId, Role};
@@ -36,16 +35,6 @@ pub struct ReportedRate {
     pub utilization: f64,
     pub resets_at: Option<i64>,
     pub ts: DateTime<Utc>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Throttle {
-    Normal,
-    /// Above the throttle threshold: fewer workers, cheaper models.
-    Reduced,
-    /// Above the stop threshold: no new work until the reset.
-    Stopped,
 }
 
 pub struct UsageMeter {
@@ -157,22 +146,6 @@ impl UsageMeter {
         used as f64 / cap as f64
     }
 
-    pub fn throttle(
-        &self,
-        harness: HarnessId,
-        settings: &UsageSettings,
-        now: DateTime<Utc>,
-    ) -> Throttle {
-        let f = self.window_fraction(harness, settings, now) * 100.0;
-        if f >= settings.stop_percent as f64 {
-            Throttle::Stopped
-        } else if f >= settings.throttle_percent as f64 {
-            Throttle::Reduced
-        } else {
-            Throttle::Normal
-        }
-    }
-
     pub fn report(&self, settings: &UsageSettings, now: DateTime<Utc>) -> Report {
         let mut rep = Report::default();
         for r in self.records() {
@@ -203,29 +176,4 @@ impl UsageMeter {
         }
         rep
     }
-}
-
-/// How many workers may run at once under a throttle level.
-pub fn max_workers(level: Throttle, configured: u32) -> u32 {
-    match level {
-        Throttle::Normal => configured,
-        Throttle::Reduced => (configured / 2).max(1),
-        Throttle::Stopped => 0,
-    }
-}
-
-/// Under a reduced throttle, the cheaper model to prefer for a worker, if the harness has one.
-pub fn cheaper_model(harness: HarnessId, model: &str) -> Option<&'static str> {
-    match (harness, model) {
-        (HarnessId::ClaudeCode, "opus" | "fable") => Some("sonnet"),
-        (HarnessId::ClaudeCode, "sonnet") => Some("haiku"),
-        (HarnessId::OpenCode, m) if !m.contains("flash") => Some("opencode-go/deepseek-v4.1-flash"),
-        (HarnessId::Codex, m) if m != "gpt-5.4-mini" => Some("gpt-5.4-mini"),
-        (HarnessId::Agy, m) if !m.contains("flash") => Some("gemini-3.8-flash-low"),
-        _ => None,
-    }
-}
-
-pub fn path_for(lab_dir: &Path) -> PathBuf {
-    lab_dir.join("usage.jsonl")
 }

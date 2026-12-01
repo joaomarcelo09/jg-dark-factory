@@ -11,15 +11,15 @@ use df_core::audit::AuditLog;
 use df_core::fsutil::OwnerLog;
 use df_core::model::Board;
 use df_core::paths::{LabPaths, StatePaths};
-use df_core::roles::{HarnessId, RolesConfig};
+use df_core::roles::RolesConfig;
 use df_core::settings::LabSettings;
 use df_core::status::{LabState, LabStatus};
 use df_hub::broker::{Broker, HostRunner, Runner};
 use df_hub::ci::{CiTracker, Verdict};
-use df_hub::control::{Control, PauseKind, SlotAnswer};
+use df_hub::control::Control;
 use df_hub::mail::{Kind, Mail};
 use df_hub::proto::{HubReply, HubRequest};
-use df_hub::usage::{Throttle, UsageMeter, max_workers};
+use df_hub::usage::UsageMeter;
 use serde_json::json;
 
 pub struct Hub {
@@ -139,37 +139,12 @@ impl Hub {
                 agent,
                 harness,
                 running,
-                worker,
+                worker: _,
             } => {
                 let settings = self.settings();
                 let mut control = Control::load(&self.lab.dir);
                 control.expire(now);
-                let h: HarnessId = harness.parse().unwrap_or(HarnessId::ClaudeCode);
-                let throttle = UsageMeter::new(self.lab.usage()).throttle(h, &settings.usage, now);
-                let configured = settings.limits.max_agents;
-                let max = if worker {
-                    max_workers(throttle, configured)
-                } else {
-                    configured
-                };
-                // A pause (with its reset time) is the most useful reason, so it is checked first;
-                // then the usage throttle, named as such rather than as a slot limit of 0.
-                let answer = match control.slot(&harness, running, configured, now) {
-                    SlotAnswer::Granted if worker && throttle == Throttle::Stopped => {
-                        SlotAnswer::Refused {
-                            reason: format!(
-                                "{harness} usage is above {}% of the estimated window; no new {harness} worker until the reset (another harness may still have room)",
-                                settings.usage.stop_percent
-                            ),
-                        }
-                    }
-                    SlotAnswer::Granted if running >= max => SlotAnswer::Refused {
-                        reason: format!(
-                            "{harness} usage is high, so workers are limited to {max} of the configured {configured} ({running} agents running); wait for an agent to finish"
-                        ),
-                    },
-                    other => other,
-                };
+                let answer = control.slot(&harness, running, settings.limits.max_agents, now);
                 self.audit("df-init", "slot", json!({"agent": agent, "harness": harness, "running": running, "answer": answer}));
                 HubReply::ok(serde_json::to_value(&answer).unwrap())
             }
@@ -180,39 +155,6 @@ impl Hub {
             HubRequest::Rate { rate } => {
                 let _ = UsageMeter::new(self.lab.usage()).record_rate(rate);
                 HubReply::ok(json!(null))
-            }
-            HubRequest::UsageLimit {
-                harness,
-                agent,
-                resets_at,
-                message,
-                parked_message,
-            } => {
-                let settings = self.settings();
-                let mut control = Control::load(&self.lab.dir);
-                let reset = resets_at.and_then(|t| DateTime::from_timestamp(t, 0));
-                let until = control.pause_for_limit(
-                    &harness,
-                    reset,
-                    &message,
-                    settings.usage.resume_after_reset_secs,
-                    now,
-                );
-                if let Some(m) = parked_message {
-                    control.park(&agent, &m, now);
-                }
-                let _ = control.save(&self.lab.dir);
-                let _ = self.log().append(&format!(
-                    "{agent}: {harness} usage limit reached; new work paused until {} ({message})",
-                    until.to_rfc3339()
-                ));
-                self.audit(
-                    &agent,
-                    "usage_limit",
-                    json!({"harness": harness, "until": until.to_rfc3339()}),
-                );
-                self.with_status(|_| {});
-                HubReply::ok(json!({"until": until.to_rfc3339()}))
             }
             HubRequest::Heartbeat => {
                 *self.heartbeat.lock().unwrap_or_else(|e| e.into_inner()) = Some(now);
@@ -433,21 +375,6 @@ impl Hub {
                 serde_json::to_value(&*self.status.lock().unwrap_or_else(|e| e.into_inner()))
                     .unwrap(),
             ),
-            HubRequest::TakeParked => {
-                let mut control = Control::load(&self.lab.dir);
-                control.expire(now);
-                if control
-                    .pauses
-                    .iter()
-                    .any(|p| p.kind == PauseKind::UsageLimit)
-                {
-                    return HubReply::ok(json!([]));
-                }
-                let items = control.take_parked();
-                let _ = control.save(&self.lab.dir);
-                self.with_status(|_| {});
-                HubReply::ok(json!(items))
-            }
             HubRequest::Stop => {
                 self.stop.store(true, Ordering::SeqCst);
                 HubReply::ok(json!("stopping"))
