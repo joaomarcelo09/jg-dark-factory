@@ -97,12 +97,12 @@ fn project_request_from_orchestrator() {
     assert!(board.get("demo").is_some());
     assert!(lab.specs().join(format!("{}.md", p.spec_sha256)).exists());
     assert!(lab.projects().join("demo/repo/.git").exists());
+    // The lab reports it; it never reads as a message from the user.
     let mails = Mail::new(&lab.dir).read("orchestrator");
-    assert!(
-        mails
-            .iter()
-            .any(|m| m.body.contains("New project queued: **demo**"))
-    );
+    assert!(mails.iter().any(|m| m.from == "lab"
+        && m.kind == df_hub::mail::Kind::Report
+        && m.body.contains("New project queued: **demo**")));
+    assert!(mails.iter().all(|m| m.from != "user"));
 }
 
 #[test]
@@ -118,11 +118,9 @@ fn project_request_name_clash() {
     let board = Board::load(&lab.board()).unwrap();
     assert_eq!(board.projects.len(), 1);
     assert_eq!(board.get("demo").unwrap().repo, first.repo);
+    // The error is the reply; it is not mailed again later, to arrive after a retry.
     let mails = Mail::new(&lab.dir).read("orchestrator");
-    assert!(mails.iter().any(|m| {
-        m.body
-            .contains(&format!("Project intake failed for {link}"))
-    }));
+    assert!(mails.iter().all(|m| !m.body.contains(link)), "{mails:?}");
 }
 
 #[test]
@@ -135,12 +133,7 @@ fn project_request_failure_cleans_up() {
     assert!(!lab.dir.join("intake/demo.md").exists());
     let board = Board::load(&lab.board()).unwrap();
     assert!(board.get("demo").is_none());
-    let mails = Mail::new(&lab.dir).read("orchestrator");
-    assert!(
-        mails
-            .iter()
-            .any(|m| m.to == "orchestrator" && m.body.contains("Project intake failed for"))
-    );
+    assert!(Mail::new(&lab.dir).read("orchestrator").is_empty());
 }
 
 #[test]

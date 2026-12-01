@@ -142,10 +142,34 @@ fn spec_history_request_from_orchestrator() {
             .any(|m| m.body.contains("Spec version 2") && m.body.contains(&v.sha256))
     );
 
-    // A failure is mailed back with the exact error.
+    assert!(mails.iter().all(|m| m.from == "lab"), "{mails:?}");
+
+    // A failure is the reply only: no mail arrives later to be taken for a new failure.
+    let before = Mail::new(&lab.dir).read("orchestrator").len();
     let err = handle_spec_request(&lab, "demo", "/etc/passwd").unwrap_err();
-    let mails = Mail::new(&lab.dir).read("orchestrator");
-    assert!(mails.iter().any(|m| m.body.contains(&err)));
+    assert!(err.contains("/lab/spec-drafts"), "{err}");
+    assert_eq!(Mail::new(&lab.dir).read("orchestrator").len(), before);
+
+    // A draft is named the way the Orchestrator sees it: a bare name or its /lab path.
+    std::fs::create_dir_all(lab.spec_drafts()).unwrap();
+    std::fs::write(lab.spec_drafts().join("third.md"), spec_text("Third goal.")).unwrap();
+    assert_eq!(
+        handle_spec_request(&lab, "demo", "third.md")
+            .unwrap()
+            .version,
+        3
+    );
+    std::fs::write(
+        lab.spec_drafts().join("fourth.md"),
+        spec_text("Fourth goal."),
+    )
+    .unwrap();
+    let v4 = handle_spec_request(&lab, "demo", "/lab/spec-drafts/fourth.md").unwrap();
+    assert_eq!(v4.version, 4);
+    // An already frozen spec can be made current again by its /lab/specs path.
+    let again = handle_spec_request(&lab, "demo", &format!("/lab/specs/{}.md", v.sha256)).unwrap();
+    assert_eq!((again.version, again.sha256), (5, v.sha256.clone()));
+    assert!(handle_spec_request(&lab, "demo", "/lab/spec-drafts/../../etc/passwd").is_err());
 
     // The wire form and the caller check.
     let req = df_init::proto::InitRequest::SpecRequest {

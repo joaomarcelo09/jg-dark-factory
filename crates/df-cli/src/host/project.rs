@@ -98,42 +98,64 @@ pub fn add(
         )
         .ok();
     let _ = Mail::new(&lab.dir).send(
-        "user",
+        "lab",
         "orchestrator",
         &format!("New project queued: **{name}** ({repo}). The frozen spec is /lab/specs/{}.md (sha256 {}); the clone is /lab/projects/{name}/repo. Form its team.", frozen.sha256, frozen.sha256),
-        Kind::Chat,
+        Kind::Report,
         None,
     );
     Ok(project)
 }
 
-/// Checks that `path` is a spec file under the lab's specs directory, with no `..`.
+/// Where a spec named by an agent is on the host: a bare file name is a draft, and the lab's own
+/// paths (`/lab/spec-drafts/...`, `/lab/specs/...`) map to their host folders. Any other path is
+/// taken as given (a host caller's own path).
+pub fn resolve_spec(lab: &LabPaths, spec: &str) -> std::path::PathBuf {
+    use df_core::paths::inside::{SPEC_DRAFTS, SPECS};
+    let under = |prefix: &str| {
+        spec.strip_prefix(prefix)
+            .and_then(|r| r.strip_prefix('/'))
+            .filter(|r| !r.is_empty())
+    };
+    if let Some(rest) = under(SPEC_DRAFTS) {
+        lab.spec_drafts().join(rest)
+    } else if let Some(rest) = under(SPECS) {
+        lab.specs().join(rest)
+    } else if !spec.contains('/') {
+        lab.spec_drafts().join(spec)
+    } else {
+        std::path::PathBuf::from(spec)
+    }
+}
+
+/// Checks that `path` is a spec file under the lab's drafts or frozen specs folder, with no `..`.
 fn check_spec_path(lab: &LabPaths, path: &std::path::Path) -> Result<(), String> {
     use std::path::Component;
-    let specs = lab.specs();
     if path.components().any(|c| c == Component::ParentDir) {
         return Err(format!(
             "spec path {} must not contain \"..\"",
             path.display()
         ));
     }
-    if !path.starts_with(&specs) {
+    let folders = [lab.spec_drafts(), lab.specs()];
+    let Some(folder) = folders.iter().find(|f| path.starts_with(f)) else {
         return Err(format!(
-            "spec path {} is outside {}; only files under it are accepted",
+            "spec path {} is outside {} (/lab/spec-drafts in the lab) and {}",
             path.display(),
-            specs.display()
+            lab.spec_drafts().display(),
+            lab.specs().display()
         ));
-    }
-    // Resolve symlinks: the real file must still be under the real specs directory.
+    };
+    // Resolve symlinks: the real file must still be under the real folder.
     let real = path
         .canonicalize()
         .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
-    let real_specs = specs.canonicalize().map_err(|e| e.to_string())?;
-    if !real.starts_with(&real_specs) {
+    let real_folder = folder.canonicalize().map_err(|e| e.to_string())?;
+    if !real.starts_with(&real_folder) {
         return Err(format!(
             "spec path {} resolves outside {}",
             path.display(),
-            specs.display()
+            folder.display()
         ));
     }
     Ok(())
@@ -176,24 +198,24 @@ pub fn add_version(
         .ok();
     let mail = Mail::new(&lab.dir);
     let _ = mail.send(
-        "user",
+        "lab",
         "orchestrator",
         &format!(
             "Spec version {} added to **{name}**: /lab/specs/{}.md (sha256 {}).",
             version.version, frozen.sha256, frozen.sha256
         ),
-        Kind::Chat,
+        Kind::Report,
         None,
     );
     if let Some(c) = coordinator {
         let _ = mail.send(
-            "user",
+            "lab",
             &c,
             &format!(
                 "The current spec of {name} changed to version {} (sha256 {}): read /lab/specs/{}.md.",
                 version.version, frozen.sha256, frozen.sha256
             ),
-            Kind::Chat,
+            Kind::Report,
             None,
         );
     }
@@ -207,17 +229,8 @@ pub fn handle_spec_request(
     project: &str,
     spec: &str,
 ) -> Result<SpecVersion, String> {
-    let result = add_version(lab, project, std::path::Path::new(spec));
-    if let Err(e) = &result {
-        let _ = Mail::new(&lab.dir).send(
-            "user",
-            "orchestrator",
-            &format!("Adding a spec version to {project} failed: {e}"),
-            Kind::Chat,
-            None,
-        );
-    }
-    result
+    // The caller gets any error in its reply; it is not mailed again later.
+    add_version(lab, project, &resolve_spec(lab, spec))
 }
 
 /// One line of `project list`, with the current spec version.
@@ -318,15 +331,7 @@ pub fn handle_project_request(
         let _ = std::fs::remove_file(&spec_path);
         added
     })();
-    if let Err(e) = &result {
-        let _ = Mail::new(&lab.dir).send(
-            "user",
-            "orchestrator",
-            &format!("Project intake failed for {link}: {e}"),
-            Kind::Chat,
-            None,
-        );
-    }
+    // The caller gets any error in its reply; it is not mailed again later.
     result
 }
 
