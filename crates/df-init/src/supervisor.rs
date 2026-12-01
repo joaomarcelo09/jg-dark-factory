@@ -18,7 +18,9 @@ use df_core::fsutil::OwnerLog;
 use df_core::roles::{HarnessId, Role, RolesConfig};
 use df_core::settings::LabSettings;
 use df_core::status::AgentState;
-use df_harness::{LabProfile, Launch, LiveEvent, LiveProtocol, SessionStart, TurnResult, adapter};
+use df_harness::{
+    LabProfile, Launch, LiveEvent, LiveProtocol, Model, SessionStart, TurnResult, adapter,
+};
 use df_hub::mail::Kind;
 use df_hub::proto::{HubReply, HubRequest};
 use df_memory::{Caller, Memory, NewEntry, Scope, Source};
@@ -171,6 +173,93 @@ impl Supervisor {
     fn note(&self, msg: &str) {
         let _ = self.log.append(msg);
         eprintln!("df-init: {}", df_core::redact::redact(msg));
+    }
+
+    /// The harness's model list, from the host's shared cache (`refresh` bypasses its TTL).
+    /// `None` when the host cannot answer: no launch may be blocked on it.
+    fn harness_models(&self, h: HarnessId, refresh: bool) -> Option<Vec<Model>> {
+        let reply = hub(
+            &self.paths,
+            &HubRequest::Models {
+                harness: h.as_str().into(),
+                refresh,
+            },
+        );
+        if !reply.ok {
+            return None;
+        }
+        serde_json::from_value(reply.data).ok()
+    }
+
+    /// Checks an agent's model and effort against the harness's model list before a launch: a
+    /// model the harness no longer offers falls back to the harness default, an effort that model
+    /// does not offer is dropped up front. The user is told, since the pair comes from their
+    /// Settings. Without a list nothing changes: a launch is never blocked on it.
+    fn validate_model(&self, name: &str, rec: AgentRecord) -> AgentRecord {
+        let mut rec = rec;
+        let Some(list) = self.harness_models(rec.harness, false) else {
+            return rec;
+        };
+        let (model, effort) =
+            validate_launch(rec.harness, rec.model.clone(), rec.effort.clone(), &list);
+        if model == rec.model && effort == rec.effort {
+            return rec;
+        }
+        let mut why = Vec::new();
+        if model != rec.model {
+            why.push(format!(
+                "{} is not offered by {}; it starts on {model} instead",
+                rec.model, rec.harness
+            ));
+        }
+        if let Some(e) = &rec.effort
+            && effort.is_none()
+        {
+            why.push(format!(
+                "{model} has no `{e}` effort level; it starts at the model's default effort"
+            ));
+        }
+        let notice = format!("{name} ({}): {}", rec.role, why.join("; "));
+        self.note(&notice);
+        let _ = hub(
+            &self.paths,
+            &HubRequest::MailSend {
+                from: "lab".into(),
+                to: "user".into(),
+                body: format!(
+                    "{notice}. Pick a model and effort the harness offers in Settings to avoid \
+                     this."
+                ),
+                kind: Kind::Report,
+                reply_to: None,
+            },
+        );
+        let _ = hub(
+            &self.paths,
+            &HubRequest::Audit {
+                actor: "df-init".into(),
+                action: "model_fallback".into(),
+                detail: json!({
+                    "agent": name,
+                    "harness": rec.harness.as_str(),
+                    "model": rec.model,
+                    "effort": rec.effort,
+                    "launched_model": model,
+                    "launched_effort": effort,
+                }),
+            },
+        );
+        {
+            let mut st = self.lock();
+            if let Some(r) = st.table.agents.get_mut(name) {
+                r.model = model.clone();
+                r.effort = effort.clone();
+            }
+            st.dirty = true;
+        }
+        rec.model = model;
+        rec.effort = effort;
+        rec
     }
 
     /// Re-reads role settings and the profile from the host (read at the moment of use).
@@ -594,6 +683,8 @@ impl Supervisor {
             }
             st.table.agents.get(name).cloned().expect("record")
         };
+        // The model and effort are validated against the harness's list before launching.
+        let rec = self.validate_model(name, rec);
         if !self.paths.harness_binary(rec.harness).exists() {
             return Err(format!(
                 "{} is set to {}, which is not installed; install or log in, or pick another harness in Settings",
@@ -730,6 +821,8 @@ impl Supervisor {
             .get(name)
             .cloned()
             .ok_or("no such agent")?;
+        // The model and effort are validated against the harness's list before launching.
+        let rec = self.validate_model(name, rec);
         self.slot(name, rec.harness, true)?;
         let h = adapter(rec.harness);
         let spec = {
@@ -824,6 +917,21 @@ impl Supervisor {
             match self.retry_without_effort(name, &rec, &effort) {
                 Ok(()) => return,
                 Err(e) => self.note(&format!("{name}: could not run again without effort: {e}")),
+            }
+        }
+        // A model the harness refuses is retried once on the validated or fallback one, behind
+        // a model list refreshed past its TTL.
+        let failure = result
+            .login_problem
+            .clone()
+            .or_else(|| result.error.clone())
+            .unwrap_or_default();
+        if !result.ok && !stopped && invalid_model_selection(&failure) {
+            match self.retry_with_validated_model(name, &rec) {
+                Ok(()) => return,
+                Err(e) => self.note(&format!(
+                    "{name}: could not run again with a validated model: {e}"
+                )),
             }
         }
         if !result.ok && !stopped {
@@ -989,6 +1097,82 @@ impl Supervisor {
                     "{name} ({}) was started on {} {} with effort `{effort}`, which that model \
                      does not have. It runs at the model's default effort instead. Pick an \
                      effort the model offers in Settings to avoid this.",
+                    rec.role, rec.harness, rec.model
+                ),
+                kind: Kind::Report,
+                reply_to: None,
+            },
+        );
+        self.start_worker(name)
+    }
+
+    /// Runs a worker again after the harness refused its model (`invalid model selection`): the
+    /// model list is refreshed past its TTL, the model and effort revalidated, and the worker
+    /// retried once with what that gives. A list that still offers the recorded pair is final:
+    /// nothing is retried, so this never loops.
+    fn retry_with_validated_model(
+        self: &Arc<Self>,
+        name: &str,
+        rec: &AgentRecord,
+    ) -> Result<(), String> {
+        let list = self
+            .harness_models(rec.harness, true)
+            .ok_or("the refreshed model list could not be read")?;
+        let (model, effort) =
+            validate_launch(rec.harness, rec.model.clone(), rec.effort.clone(), &list);
+        if model == rec.model && effort == rec.effort {
+            return Err(format!(
+                "the refreshed list still offers {} `{}`",
+                rec.harness, rec.model
+            ));
+        }
+        self.transcript(
+            name,
+            &format!(
+                "{} refused `{}`: running again on `{model}`",
+                rec.harness, rec.model
+            ),
+        );
+        {
+            let mut st = self.lock();
+            st.run.remove(name);
+            if let Some(r) = st.table.agents.get_mut(name) {
+                r.model = model.clone();
+                r.effort = effort.clone();
+                r.pid = None;
+            }
+            st.dirty = true;
+        }
+        let _ = hub(
+            &self.paths,
+            &HubRequest::Audit {
+                actor: "df-init".into(),
+                action: "model_fallback".into(),
+                detail: json!({
+                    "agent": name,
+                    "harness": rec.harness.as_str(),
+                    "refused": rec.model,
+                    "model": model,
+                    "effort": effort,
+                }),
+            },
+        );
+        let again = if model != rec.model {
+            format!("It runs on `{model}` instead.")
+        } else {
+            format!(
+                "It runs at the model's default effort instead: {model} has no `{}` effort level.",
+                rec.effort.as_deref().unwrap_or_default()
+            )
+        };
+        let _ = hub(
+            &self.paths,
+            &HubRequest::MailSend {
+                from: "lab".into(),
+                to: "user".into(),
+                body: format!(
+                    "{name} ({}) was started on {} `{}`, which the harness refused. {again} Pick \
+                     what the harness offers in Settings to avoid this.",
                     rec.role, rec.harness, rec.model
                 ),
                 kind: Kind::Report,
@@ -2189,6 +2373,39 @@ fn default_model(h: HarnessId) -> String {
     .into()
 }
 
+/// Checks a launch's model and effort against the harness's model list: a model the harness no
+/// longer offers falls back to the harness default, an effort that model does not offer is
+/// dropped (the harness would refuse the run before any work). An empty list decides nothing.
+fn validate_launch(
+    h: HarnessId,
+    model: String,
+    effort: Option<String>,
+    list: &[Model],
+) -> (String, Option<String>) {
+    if list.is_empty() {
+        return (model, effort);
+    }
+    let model = match list.iter().find(|m| m.id == model) {
+        Some(_) => model,
+        None => default_model(h),
+    };
+    let offered = list
+        .iter()
+        .find(|m| m.id == model)
+        .map(|m| m.efforts.as_slice())
+        .unwrap_or(&[]);
+    let effort = effort.filter(|e| offered.iter().any(|x| x == e));
+    (model, effort)
+}
+
+/// Whether a harness failure text is the refusal of the model selection itself (the run never
+/// started), whatever model or harness wording wraps it.
+fn invalid_model_selection(detail: &str) -> bool {
+    detail
+        .to_ascii_lowercase()
+        .contains("invalid model selection")
+}
+
 /// Names a plan usage limit the harness reported, so whoever reads the failure knows the turn
 /// hit the plan's limit. The lab does not pause or retry for it: the reader decides.
 fn limit_note(limit: Option<&df_harness::UsageLimit>) -> String {
@@ -2201,4 +2418,82 @@ fn limit_note(limit: Option<&df_harness::UsageLimit>) -> String {
         });
         format!("the harness reported a usage limit{reset}; the lab does not pause for it. ")
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_offered_model_and_effort_are_kept() {
+        let list = vec![Model::new("gemini-3.8-flash", &["medium", "high"])];
+        let (m, e) = validate_launch(
+            HarnessId::Agy,
+            "gemini-3.8-flash".into(),
+            Some("high".into()),
+            &list,
+        );
+        assert_eq!(m, "gemini-3.8-flash");
+        assert_eq!(e.as_deref(), Some("high"));
+    }
+
+    #[test]
+    fn a_model_the_harness_no_longer_offers_falls_back_to_its_default() {
+        let list = vec![Model::new("gemini-4.0-pro", &["high"])];
+        let (m, e) = validate_launch(
+            HarnessId::Agy,
+            "gemini-3.8-flash-high".into(),
+            Some("high".into()),
+            &list,
+        );
+        assert_eq!(m, "gemini-3.8-flash-medium");
+        // The fallback model's list entry does not offer the effort either: dropped.
+        assert_eq!(e, None);
+    }
+
+    #[test]
+    fn an_effort_the_model_does_not_offer_is_dropped() {
+        let list = vec![Model::new("glm-5.3", &["low", "high", "max"])];
+        let (m, e) = validate_launch(
+            HarnessId::OpenCode,
+            "glm-5.3".into(),
+            Some("medium".into()),
+            &list,
+        );
+        assert_eq!(m, "glm-5.3");
+        assert_eq!(e, None);
+        // A model with no effort setting drops any effort.
+        let list = vec![Model::new("gpt-5.4-mini", &[])];
+        let (_, e) = validate_launch(
+            HarnessId::Codex,
+            "gpt-5.4-mini".into(),
+            Some("medium".into()),
+            &list,
+        );
+        assert_eq!(e, None);
+    }
+
+    #[test]
+    fn an_empty_list_decides_nothing() {
+        let (m, e) = validate_launch(
+            HarnessId::Agy,
+            "gemini-3.8-flash-high".into(),
+            Some("high".into()),
+            &[],
+        );
+        assert_eq!(m, "gemini-3.8-flash-high");
+        assert_eq!(e.as_deref(), Some("high"));
+    }
+
+    #[test]
+    fn a_model_refusal_is_recognized_harness_wording_and_case_aside() {
+        assert!(invalid_model_selection(
+            "invalid model selection gemini-3.8-flash-high"
+        ));
+        assert!(invalid_model_selection(
+            "Error: Invalid Model Selection: unknown id"
+        ));
+        assert!(!invalid_model_selection("Variant unavailable for glm-5.3"));
+        assert!(!invalid_model_selection(""));
+    }
 }

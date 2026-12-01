@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use df_core::roles::{HarnessId, Role, RolesConfig};
-use df_harness::{Availability, Model, RealRunner, adapter, resolve::resolve_binary};
+use df_harness::{Availability, Model, adapter, resolve::resolve_binary};
 use df_sandbox::config::Bind;
 
 pub fn user_home() -> PathBuf {
@@ -92,21 +92,7 @@ pub fn container_binds(
     Ok(binds)
 }
 
-/// The model cache: `<state>/cache/models/<harness>.json`.
+/// The model cache: `<state>/cache/models/<harness>.json`, fresh for one TTL (df-harness).
 pub fn models(h: HarnessId, cache_dir: &Path, refresh: bool) -> Result<Vec<Model>, String> {
-    let file = cache_dir.join(format!("{}.json", h.as_str()));
-    if !refresh
-        && let Some(m) = std::fs::read(&file)
-            .ok()
-            .and_then(|b| serde_json::from_slice::<Vec<Model>>(&b).ok())
-    {
-        return Ok(m);
-    }
-    let binary = match availability(h) {
-        Availability::Available { binary } | Availability::NotLoggedIn { binary, .. } => binary,
-        Availability::NotInstalled { reason } => return Err(reason),
-    };
-    let list = adapter(h).list_models(&binary, &user_home(), &RealRunner)?;
-    let _ = df_core::fsutil::write_json_atomic(&file, &list, 0o644);
-    Ok(list)
+    df_harness::model_cache::models(h, cache_dir, refresh)
 }

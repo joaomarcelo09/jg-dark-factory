@@ -219,6 +219,16 @@ impl SettingsModel {
         self.roles.set(role, s);
         Ok(())
     }
+
+    /// Whether the role's saved model is still offered by its harness. `true` without a loaded
+    /// list, so a model is never flagged without evidence that it is gone.
+    pub fn model_offered(&self, role: Role) -> bool {
+        let s = self.roles.get(role);
+        match self.models.get(&s.harness) {
+            None => true,
+            Some(ms) => ms.is_empty() || ms.iter().any(|m| m.id == s.model),
+        }
+    }
 }
 
 /// Notification policy for the desktop's own use (shared with the host service).
@@ -229,5 +239,51 @@ pub trait NotifyPolicy {
 impl NotifyPolicy for df_core::settings::Appearance {
     fn should_notify(&self, kind: df_hub::mail::Kind) -> bool {
         self.should_notify_kind(kind == df_hub::mail::Kind::Question)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A Settings model whose one role uses `harness`, with the harness offering `models`.
+    fn settings(harness: HarnessId, model: &str, models: Vec<Model>) -> SettingsModel {
+        let mut roles = RolesConfig::default();
+        roles.set(Role::Orchestrator, RoleSetting::new(harness, model, None));
+        SettingsModel {
+            roles,
+            models: [(harness, models)].into(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn a_model_the_harness_still_offers_is_not_flagged() {
+        let s = settings(
+            HarnessId::Agy,
+            "gemini-3.8-flash",
+            vec![Model::new("gemini-3.8-flash", &["medium", "high"])],
+        );
+        assert!(s.model_offered(Role::Orchestrator));
+    }
+
+    #[test]
+    fn a_model_the_harness_no_longer_offers_is_flagged() {
+        let s = settings(
+            HarnessId::Agy,
+            "gemini-3.8-flash",
+            vec![Model::new("gemini-4.0-pro", &["high"])],
+        );
+        assert!(!s.model_offered(Role::Orchestrator));
+    }
+
+    #[test]
+    fn without_a_loaded_list_nothing_is_flagged() {
+        let s = settings(HarnessId::Agy, "gemini-3.8-flash", Vec::new());
+        let mut none = s.clone();
+        none.models.clear();
+        assert!(none.model_offered(Role::Orchestrator));
+        // An empty list is no evidence either: the harness may report no models at all.
+        assert!(s.model_offered(Role::Orchestrator));
     }
 }

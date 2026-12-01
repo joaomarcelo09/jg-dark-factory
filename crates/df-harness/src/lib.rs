@@ -21,6 +21,7 @@ pub mod agy;
 pub mod claude;
 pub mod codex;
 pub mod limits;
+pub mod model_cache;
 pub mod opencode;
 pub mod profile;
 pub mod resolve;
