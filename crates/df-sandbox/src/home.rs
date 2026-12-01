@@ -133,4 +133,56 @@ mod tests {
             .is_err()
         );
     }
+
+    #[test]
+    fn prepare_relinks_login_on_every_start() {
+        let homes = tempfile::tempdir().unwrap();
+        let stage = tempfile::tempdir().unwrap();
+        let h = df_harness::adapter(HarnessId::ClaudeCode);
+        let launch = Launch {
+            role: df_harness::Role::Coder,
+            agent: "coder-1".into(),
+            program: "/opt/df/harness/claude/claude".into(),
+            model: "sonnet".into(),
+            effort: None,
+            home: homes.path().join("coder-1"),
+            cwd: "/lab".into(),
+            system_prompt: "x".into(),
+            max_turns: None,
+        };
+        let run = || {
+            prepare(
+                homes.path(),
+                h.as_ref(),
+                &LabProfile::builtin(),
+                &launch,
+                stage.path(),
+            )
+            .unwrap()
+        };
+        let home = run();
+        let lf = h.login_files().into_iter().find(|l| !l.copy).unwrap();
+        let link = home.join(&lf.home_rel);
+        let target = stage.path().join(&lf.user_rel);
+        assert_eq!(fs::read_link(&link).unwrap(), target);
+        // A token refresh in the agent: a new file renamed over the link.
+        let tmp = link.with_extension("refresh.tmp");
+        fs::write(&tmp, r#"{"fake":"refreshed-token"}"#).unwrap();
+        fs::rename(&tmp, &link).unwrap();
+        assert!(
+            !fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        // The next start restores the link into the stage.
+        run();
+        assert!(
+            fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(fs::read_link(&link).unwrap(), target);
+    }
 }
