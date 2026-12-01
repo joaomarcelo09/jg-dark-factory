@@ -559,6 +559,7 @@ impl LiveProtocol for AppServer {
                     context_tokens: self.context,
                     usage_limit,
                     login_problem,
+                    effort_rejected: false,
                 }));
             }
             None => {

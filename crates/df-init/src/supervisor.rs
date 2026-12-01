@@ -813,6 +813,16 @@ impl Supervisor {
             let expected = st.run.get(name).is_some_and(|r| r.expected_exit);
             (by.is_some() || expected, by)
         };
+        if !result.ok
+            && !stopped
+            && result.effort_rejected
+            && let Some(effort) = rec.effort.clone()
+        {
+            match self.retry_without_effort(name, &rec, &effort) {
+                Ok(()) => return,
+                Err(e) => self.note(&format!("{name}: could not run again without effort: {e}")),
+            }
+        }
         if let Some(limit) = &result.usage_limit {
             let reply = hub(
                 &self.paths,
@@ -939,6 +949,62 @@ impl Supervisor {
             }
         }
         self.publish();
+    }
+
+    /// Runs a worker again at its model's default effort, after the harness refused the effort
+    /// level it was given (the run did no work). The user is told, since the level comes from
+    /// their Settings or from the one who started the worker.
+    fn retry_without_effort(
+        self: &Arc<Self>,
+        name: &str,
+        rec: &AgentRecord,
+        effort: &str,
+    ) -> Result<(), String> {
+        self.transcript(
+            name,
+            &format!(
+                "{} has no `{effort}` effort level: running again at the model's default effort",
+                rec.model
+            ),
+        );
+        {
+            let mut st = self.lock();
+            st.run.remove(name);
+            if let Some(r) = st.table.agents.get_mut(name) {
+                r.effort = None;
+                r.pid = None;
+            }
+            st.dirty = true;
+        }
+        let _ = hub(
+            &self.paths,
+            &HubRequest::Audit {
+                actor: "df-init".into(),
+                action: "effort_fallback".into(),
+                detail: serde_json::json!({
+                    "agent": name,
+                    "harness": rec.harness.as_str(),
+                    "model": rec.model,
+                    "effort": effort,
+                }),
+            },
+        );
+        let _ = hub(
+            &self.paths,
+            &HubRequest::MailSend {
+                from: "lab".into(),
+                to: "user".into(),
+                body: format!(
+                    "{name} ({}) was started on {} {} with effort `{effort}`, which that model \
+                     does not have. It runs at the model's default effort instead. Pick an \
+                     effort the model offers in Settings to avoid this.",
+                    rec.role, rec.harness, rec.model
+                ),
+                kind: Kind::Report,
+                reply_to: None,
+            },
+        );
+        self.start_worker(name)
     }
 
     /// Starts a worker's follow-up job: a fresh one-shot whose brief holds everything.

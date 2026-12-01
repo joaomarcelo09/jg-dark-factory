@@ -110,6 +110,7 @@ pub fn parse_result(r: &Value) -> TurnResult {
             Agy.detect_usage_limit(&err)
         },
         login_problem: None,
+        effort_rejected: false,
     }
 }
 

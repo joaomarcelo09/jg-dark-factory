@@ -367,6 +367,11 @@ impl Harness for OpenCode {
         let failed = exit_code != Some(0) || error.is_some();
         r.ok = !failed;
         r.text = text;
+        // Effort levels differ by model (glm has low, high and max; gpt also has medium), and
+        // opencode refuses an unknown one before any work.
+        r.effort_rejected = error
+            .as_deref()
+            .is_some_and(|e| e.starts_with("Variant unavailable for "));
         if failed {
             let detail = error.clone().unwrap_or_else(|| stderr.trim().to_string());
             r.usage_limit = self.detect_usage_limit(&detail);
@@ -670,6 +675,7 @@ impl LiveProtocol for Acp {
                         .or_else(|| (self.usage.total() > 0).then(|| self.usage.total())),
                     usage_limit,
                     login_problem: None,
+                    effort_rejected: false,
                 }));
             }
             _ => events.push(LiveEvent::Activity),
