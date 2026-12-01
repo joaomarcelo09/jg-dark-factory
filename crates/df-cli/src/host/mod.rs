@@ -6,6 +6,7 @@ pub mod e2e;
 pub mod harness;
 pub mod hub;
 pub mod lab;
+pub mod login_sync;
 pub mod project;
 pub mod watchdog;
 

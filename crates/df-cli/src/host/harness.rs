@@ -57,14 +57,18 @@ pub fn check_roles(roles: &RolesConfig, avail: &BTreeMap<HarnessId, Availability
         .collect()
 }
 
-/// Binds for every available harness: its native binary and its login files, read-only. Login
-/// files the adapter derives (see `Harness::stage_login`) are written into `stage_root` first —
-/// a credentials-only snapshot, never the user's whole store.
+/// Binds for every available harness: its native binary, and its login folder
+/// `<stage_root>/<harness>` read-only at `/opt/df/login/<harness>`. A folder, not single files: a
+/// file renamed into the stage shows inside at once. The folder holds copies of the login files
+/// (see `login_sync`) and the files the adapter derives (see `Harness::stage_login`) — a
+/// credentials-only snapshot, never the user's whole store.
 pub fn container_binds(
     avail: &BTreeMap<HarnessId, Availability>,
     stage_root: &Path,
 ) -> Result<Vec<Bind>, String> {
     let home = user_home();
+    // Fresh copies of the login files at every container start; the folders are what is mounted.
+    super::login_sync::populate(avail, &home, stage_root)?;
     let mut binds = Vec::new();
     for (h, a) in avail {
         let Availability::Available { binary } = a else {
@@ -77,28 +81,13 @@ pub fn container_binds(
                 .join(h.as_str())
                 .join(ad.binary_name()),
         ));
-        for lf in ad.login_files() {
-            // A `copy` login file is never bound from the user's home: it is derived by
-            // `stage_login` below, so only the credentials-only snapshot enters the lab.
-            if lf.copy {
-                continue;
-            }
-            let src = home.join(&lf.user_rel);
-            if src.exists() {
-                binds.push(Bind::ro(
-                    src,
-                    Path::new("/opt/df/login")
-                        .join(h.as_str())
-                        .join(&lf.user_rel),
-                ));
-            }
-        }
-        for rel in ad.stage_login(&home, &stage_root.join(h.as_str()))? {
-            binds.push(Bind::ro(
-                stage_root.join(h.as_str()).join(&rel),
-                Path::new("/opt/df/login").join(h.as_str()).join(&rel),
-            ));
-        }
+        // The derived snapshot is written into the same stage folder, so the one folder bind
+        // below carries it too.
+        ad.stage_login(&home, &stage_root.join(h.as_str()))?;
+        binds.push(Bind::ro(
+            stage_root.join(h.as_str()),
+            Path::new("/opt/df/login").join(h.as_str()),
+        ));
     }
     Ok(binds)
 }

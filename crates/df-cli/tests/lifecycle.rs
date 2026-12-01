@@ -481,3 +481,52 @@ fn workers_start_fresh_with_everything_in_their_brief() {
     assert_ne!(code, Some(0));
     assert!(err.contains("no memory access"), "{err}");
 }
+
+#[test]
+fn login_folder_mount_sees_host_refresh() {
+    use df_cli::host::login_sync::LoginSync;
+    use df_core::roles::HarnessId;
+    use df_harness::Availability;
+
+    let lab = Lab::new("login_folder");
+    lab.start();
+    let inside = "/opt/df/login/claude-code/.claude/.credentials.json";
+    let (out, err, code) = lab.inside("orchestrator", &format!("cat {inside}"));
+    assert_eq!(code, Some(0), "{err}");
+    assert!(out.contains("test-fake"), "{out}");
+
+    let avail = std::collections::BTreeMap::from([(
+        HarnessId::ClaudeCode,
+        Availability::Available {
+            binary: lab.home.join(".local/bin/claude"),
+        },
+    )]);
+    let stage = lab.paths.run().join("login");
+    let mut sync = LoginSync::new();
+    assert!(sync.tick(&avail, &lab.home, &stage).is_empty());
+
+    // The host CLI refreshes its login: a new file renamed into place.
+    let cred = lab.home.join(".claude/.credentials.json");
+    let tmp = lab.home.join(".claude/.credentials.json.new");
+    std::fs::write(
+        &tmp,
+        r#"{"claudeAiOauth":{"refreshToken":"test-fake-refreshed","subscriptionType":"pro"}}"#,
+    )
+    .unwrap();
+    std::fs::File::options()
+        .write(true)
+        .open(&tmp)
+        .unwrap()
+        .set_modified(std::time::SystemTime::now() + Duration::from_secs(5))
+        .unwrap();
+    std::fs::rename(&tmp, &cred).unwrap();
+    assert_eq!(
+        sync.tick(&avail, &lab.home, &stage),
+        vec![HarnessId::ClaudeCode]
+    );
+
+    // No restart: the running container sees the new file.
+    let (out, err, code) = lab.inside("orchestrator", &format!("cat {inside}"));
+    assert_eq!(code, Some(0), "{err}");
+    assert!(out.contains("test-fake-refreshed"), "{out}");
+}

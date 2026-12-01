@@ -355,6 +355,8 @@ fn spawn_monitors(
     std::thread::spawn(move || {
         let mut last_disk = Instant::now() - Duration::from_secs(3600);
         let mut last_watch = Instant::now();
+        let mut last_login = Instant::now();
+        let mut login_sync = crate::host::login_sync::LoginSync::new();
         loop {
             std::thread::sleep(Duration::from_secs(2));
             let settings = hub.settings();
@@ -378,6 +380,18 @@ fn spawn_monitors(
             if last_watch.elapsed() > Duration::from_secs(60) {
                 last_watch = Instant::now();
                 let _ = watchdog::check(&state, &lab, true);
+            }
+            if last_login.elapsed() > Duration::from_secs(60) {
+                last_login = Instant::now();
+                let avail = harness::all();
+                let home = harness::user_home();
+                for h in login_sync.tick(&avail, &home, &lab.run().join("login")) {
+                    hub.audit(
+                        "host",
+                        "login_synced",
+                        json!({"harness": h.as_str(), "direction": "host_to_lab"}),
+                    );
+                }
             }
             crate::host::project::maybe_daily_summary(&lab);
         }
