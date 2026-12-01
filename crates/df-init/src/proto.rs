@@ -1,5 +1,6 @@
 //! Requests served by `df-init` on `/lab/run/init.sock`, besides streaming exec.
 
+use df_core::tasks::TaskStatus;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -82,6 +83,48 @@ pub enum InitRequest {
     },
     /// The board (any agent).
     ProjectList,
+    /// Creates a task card (host, Orchestrator or the project's Coordinator).
+    TaskCreate {
+        title: String,
+        description: String,
+        project: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        repo: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        parent: Option<String>,
+        queue: bool,
+    },
+    /// The task list (any agent).
+    TaskList,
+    TaskMove {
+        key: String,
+        status: TaskStatus,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        who: Option<String>,
+    },
+    TaskLog {
+        key: String,
+        text: String,
+    },
+    TaskDetails {
+        key: String,
+        details: String,
+    },
+    TaskAssign {
+        key: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        worker: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        agent: Option<String>,
+    },
+    TaskPr {
+        key: String,
+        pr: u64,
+    },
+    TaskComment {
+        key: String,
+        text: String,
+    },
     /// Asks the host to add a spec version to a project from a file under `/lab/specs`
     /// (Orchestrator).
     SpecRequest {

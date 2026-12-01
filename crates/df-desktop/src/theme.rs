@@ -3,6 +3,7 @@
 //! The colours come from the Lab redesign spec (section 3) and have a dark and a light variant.
 //! Fonts are the iced system defaults: no font is bundled.
 
+use df_core::tasks::TaskColumn;
 use iced::widget::{button, container};
 use iced::{Background, Border, Color, Font, Theme};
 
@@ -23,6 +24,15 @@ pub struct Tokens {
     pub danger_bg: Color,
     pub danger_border: Color,
     pub neutral_badge: Color,
+    /// The stage colours of the Board's column headers.
+    pub stage_backlog: Color,
+    pub stage_progress: Color,
+    pub stage_review: Color,
+    pub stage_done: Color,
+    /// The stable project-chip palette; a project always gets the same entry.
+    pub project_chips: [Color; 4],
+    /// The background of a card's log block.
+    pub bg_log: Color,
     /// Corner radius shared by pills, cards and badges, in logical pixels.
     pub radius: f32,
 }
@@ -48,6 +58,17 @@ pub const DARK: Tokens = Tokens {
     danger_bg: Color::from_rgba8(0xef, 0x44, 0x44, 0.08),
     danger_border: Color::from_rgba8(0xef, 0x44, 0x44, 0.35),
     neutral_badge: Color::from_rgb8(0x3a, 0x3f, 0x4a),
+    stage_backlog: Color::from_rgb8(0x8a, 0x90, 0x9b),
+    stage_progress: Color::from_rgb8(0xf5, 0xb8, 0x2e),
+    stage_review: Color::from_rgb8(0x38, 0xbd, 0xf8),
+    stage_done: Color::from_rgb8(0x22, 0xc5, 0x5e),
+    project_chips: [
+        Color::from_rgb8(0x63, 0x66, 0xf1),
+        Color::from_rgb8(0x22, 0xa6, 0xc9),
+        Color::from_rgb8(0xa8, 0x55, 0xf7),
+        Color::from_rgb8(0xf9, 0x73, 0x16),
+    ],
+    bg_log: Color::from_rgb8(0x16, 0x19, 0x1e),
     radius: 6.0,
 };
 
@@ -67,6 +88,17 @@ pub const LIGHT: Tokens = Tokens {
     danger_bg: Color::from_rgba8(0xdc, 0x26, 0x26, 0.06),
     danger_border: Color::from_rgba8(0xdc, 0x26, 0x26, 0.35),
     neutral_badge: Color::from_rgb8(0xe2, 0xe5, 0xea),
+    stage_backlog: Color::from_rgb8(0x6b, 0x72, 0x80),
+    stage_progress: Color::from_rgb8(0xb4, 0x53, 0x09),
+    stage_review: Color::from_rgb8(0x02, 0x84, 0xc7),
+    stage_done: Color::from_rgb8(0x16, 0xa3, 0x4a),
+    project_chips: [
+        Color::from_rgb8(0x63, 0x66, 0xf1),
+        Color::from_rgb8(0x22, 0xa6, 0xc9),
+        Color::from_rgb8(0xa8, 0x55, 0xf7),
+        Color::from_rgb8(0xf9, 0x73, 0x16),
+    ],
+    bg_log: Color::from_rgb8(0xf4, 0xf5, 0xf7),
     radius: 6.0,
 };
 
@@ -202,6 +234,43 @@ pub fn dot(tone: Tone) -> impl Fn(&Theme) -> container::Style + 'static {
     }
 }
 
+/// The colour of a Board stage: the column header text and dot.
+pub fn stage_color(tokens: &Tokens, column: TaskColumn) -> Color {
+    match column {
+        TaskColumn::Backlog => tokens.stage_backlog,
+        TaskColumn::InProgress => tokens.stage_progress,
+        TaskColumn::Review => tokens.stage_review,
+        TaskColumn::Done => tokens.stage_done,
+    }
+}
+
+/// A small round dot in a Board stage colour, next to the column title.
+pub fn stage_dot(column: TaskColumn) -> impl Fn(&Theme) -> container::Style + 'static {
+    move |theme| {
+        let color = stage_color(tokens_for_theme(theme), column);
+        container::Style {
+            background: Some(Background::Color(color)),
+            border: Border::default().rounded(999.0),
+            ..container::Style::default()
+        }
+    }
+}
+
+/// The project chip's colour, stable for the project's name.
+pub fn project_color(tokens: &Tokens, project: &str) -> Color {
+    let hash = project
+        .bytes()
+        .fold(0xcbf2_9ce4_8422_2325u64, |hash, byte| {
+            (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3)
+        });
+    tokens.project_chips[(hash % tokens.project_chips.len() as u64) as usize]
+}
+
+/// A colour at the ~15% opacity used by tinted chips, keeping the text in full colour.
+pub fn tint(color: Color) -> Color {
+    color.scale_alpha(0.15)
+}
+
 /// The top bar's background.
 pub fn top_bar(theme: &Theme) -> container::Style {
     let t = tokens_for_theme(theme);
@@ -218,6 +287,155 @@ pub fn panel_header(theme: &Theme) -> container::Style {
     container::Style {
         text_color: Some(t.text),
         background: Some(Background::Color(t.bg_panel)),
+        ..container::Style::default()
+    }
+}
+
+/// The surface of one Board column.
+pub fn board_column(theme: &Theme) -> container::Style {
+    let t = tokens_for_theme(theme);
+    container::Style {
+        text_color: Some(t.text),
+        background: Some(Background::Color(t.bg_panel)),
+        border: Border {
+            color: t.border,
+            width: 1.0,
+            radius: t.radius.into(),
+        },
+        ..container::Style::default()
+    }
+}
+
+/// The Board's task drawer: a panel surface that sits above the columns.
+pub fn task_drawer(theme: &Theme) -> container::Style {
+    let t = tokens_for_theme(theme);
+    container::Style {
+        text_color: Some(t.text),
+        background: Some(Background::Color(t.bg_panel)),
+        border: Border {
+            color: t.border,
+            width: 1.0,
+            radius: t.radius.into(),
+        },
+        ..container::Style::default()
+    }
+}
+
+/// The semantic colour of a card's sub-status pill or a log-note prefix.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PillTone {
+    Neutral,
+    Info,
+    Success,
+    Warning,
+    Danger,
+}
+
+/// The full-colour text of a pill tone.
+pub fn tone_color(tokens: &Tokens, tone: PillTone) -> Color {
+    match tone {
+        PillTone::Neutral => tokens.text_muted,
+        PillTone::Info => tokens.stage_review,
+        PillTone::Success => tokens.ok,
+        PillTone::Warning => tokens.warning,
+        PillTone::Danger => tokens.danger,
+    }
+}
+
+/// A sub-status pill: full-colour text on a 15% tint of the same colour.
+pub fn pill(tone: PillTone) -> impl Fn(&Theme) -> container::Style + 'static {
+    move |theme| {
+        let tokens = tokens_for_theme(theme);
+        let color = tone_color(tokens, tone);
+        container::Style {
+            text_color: Some(color),
+            background: Some(Background::Color(tint(color))),
+            border: Border::default().rounded(tokens.radius),
+            ..container::Style::default()
+        }
+    }
+}
+
+/// The project chip: the project's stable colour on a tint of it.
+pub fn project_chip(project: &str) -> impl Fn(&Theme) -> container::Style + 'static {
+    let project = project.to_string();
+    move |theme| {
+        let tokens = tokens_for_theme(theme);
+        let color = project_color(tokens, &project);
+        container::Style {
+            text_color: Some(color),
+            background: Some(Background::Color(tint(color))),
+            border: Border::default().rounded(tokens.radius),
+            ..container::Style::default()
+        }
+    }
+}
+
+/// A clickable scope-bar chip: the selected one is tinted and outlined in its colour, the others
+/// keep their colour on the panel with a neutral border.
+pub fn scope_chip(
+    color: Color,
+    selected: bool,
+) -> impl Fn(&Theme, button::Status) -> button::Style + 'static {
+    move |theme, status| {
+        let t = tokens_for_theme(theme);
+        let base = button::Style {
+            text_color: color,
+            background: selected.then(|| Background::Color(tint(color))),
+            border: Border {
+                color: if selected { color } else { t.border },
+                width: 1.0,
+                radius: t.radius.into(),
+            },
+            ..button::Style::default()
+        };
+        match status {
+            button::Status::Hovered | button::Status::Pressed => button::Style {
+                background: Some(Background::Color(tint(color))),
+                border: Border {
+                    color,
+                    ..base.border
+                },
+                ..base
+            },
+            _ => base,
+        }
+    }
+}
+
+/// A Board card: a button surface whose border shifts towards the muted text colour under the
+/// mouse, so it reads lighter on dark and stronger on light.
+pub fn board_card(theme: &Theme, status: button::Status) -> button::Style {
+    let t = tokens_for_theme(theme);
+    let base = button::Style {
+        background: Some(Background::Color(t.bg_card)),
+        text_color: t.text,
+        border: Border {
+            color: t.border,
+            width: 1.0,
+            radius: t.radius.into(),
+        },
+        ..button::Style::default()
+    };
+    match status {
+        button::Status::Hovered | button::Status::Pressed => button::Style {
+            border: Border {
+                color: mix(t.border, t.text_muted, 0.7),
+                ..base.border
+            },
+            ..base
+        },
+        _ => base,
+    }
+}
+
+/// The background of a card's log block.
+pub fn log_block(theme: &Theme) -> container::Style {
+    let t = tokens_for_theme(theme);
+    container::Style {
+        text_color: Some(t.text),
+        background: Some(Background::Color(t.bg_log)),
+        border: Border::default().rounded(t.radius),
         ..container::Style::default()
     }
 }
@@ -337,6 +555,17 @@ fn shade(color: Color, factor: f32) -> Color {
     }
 }
 
+/// Mixes `amount` of `to` into `from`, keeping the alpha of `from`.
+fn mix(from: Color, to: Color, amount: f32) -> Color {
+    let amount = amount.clamp(0.0, 1.0);
+    Color {
+        r: from.r + (to.r - from.r) * amount,
+        g: from.g + (to.g - from.g) * amount,
+        b: from.b + (to.b - from.b) * amount,
+        ..from
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -345,5 +574,53 @@ mod tests {
     fn tokens_follow_the_resolved_theme() {
         assert_eq!(tokens_for_theme(&Theme::Light), &LIGHT);
         assert_eq!(tokens_for_theme(&Theme::Dark), &DARK);
+    }
+
+    #[test]
+    fn board_stage_colours_follow_the_column() {
+        assert_eq!(stage_color(&DARK, TaskColumn::Backlog), DARK.stage_backlog);
+        assert_eq!(
+            stage_color(&DARK, TaskColumn::InProgress),
+            DARK.stage_progress
+        );
+        assert_eq!(stage_color(&DARK, TaskColumn::Review), DARK.stage_review);
+        assert_eq!(stage_color(&DARK, TaskColumn::Done), DARK.stage_done);
+    }
+
+    #[test]
+    fn a_project_keeps_its_chip_colour() {
+        let first = project_color(&DARK, "toy");
+        assert_eq!(first, project_color(&DARK, "toy"));
+        assert!(DARK.project_chips.contains(&first));
+        assert_eq!(tint(first).a, 0.15);
+    }
+
+    #[test]
+    fn pill_tones_come_from_the_resolved_palette() {
+        assert_eq!(tone_color(&DARK, PillTone::Warning), DARK.warning);
+        assert_eq!(tone_color(&DARK, PillTone::Danger), DARK.danger);
+        assert_eq!(tone_color(&LIGHT, PillTone::Info), LIGHT.stage_review);
+        assert_eq!(tone_color(&LIGHT, PillTone::Success), LIGHT.ok);
+        assert_eq!(tone_color(&LIGHT, PillTone::Neutral), LIGHT.text_muted);
+    }
+
+    #[test]
+    fn a_hovered_card_moves_its_border_towards_the_text() {
+        let active = |theme| board_card(theme, button::Status::Active).border.color;
+        let hovered = |theme| board_card(theme, button::Status::Hovered).border.color;
+
+        let dark = active(&Theme::Dark);
+        let dark_hovered = hovered(&Theme::Dark);
+        assert!(
+            dark_hovered.r > dark.r && dark_hovered.g > dark.g && dark_hovered.b > dark.b,
+            "the dark border must lighten"
+        );
+
+        let light = active(&Theme::Light);
+        let light_hovered = hovered(&Theme::Light);
+        assert!(
+            light_hovered.r < light.r && light_hovered.g < light.g && light_hovered.b < light.b,
+            "the light border must become stronger"
+        );
     }
 }

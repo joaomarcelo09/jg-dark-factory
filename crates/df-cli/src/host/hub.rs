@@ -298,6 +298,10 @@ impl Hub {
                             p.merged_prs.push(*pr);
                         }
                         let _ = b.save(&self.lab.board());
+                        // The matching task records the PR too: the Board's total is read from
+                        // the task list, not from the project row.
+                        let _ =
+                            crate::host::task::record_merged_pr(&self.lab, project, *pr, "broker");
                         let mut t = CiTracker::load(&df_hub::ci::path_for(&self.lab.dir));
                         t.clear(&format!("{project}#{pr}"));
                         let _ = t.save(&df_hub::ci::path_for(&self.lab.dir));
@@ -402,6 +406,86 @@ impl Hub {
                 Ok(b) => HubReply::ok(serde_json::to_value(&b).unwrap()),
                 Err(e) => HubReply::err(e.to_string()),
             },
+            HubRequest::TaskCreate {
+                actor,
+                title,
+                description,
+                project,
+                repo,
+                parent,
+                queue,
+            } => {
+                let new = crate::host::task::NewTask {
+                    title,
+                    description,
+                    project,
+                    repo,
+                    parent,
+                    queue,
+                    version: None,
+                };
+                match crate::host::task::create(&self.lab, new, &actor) {
+                    Ok(t) => HubReply::ok(serde_json::to_value(&t).unwrap()),
+                    Err(e) => HubReply::err(e),
+                }
+            }
+            HubRequest::TaskList => match df_core::tasks::TaskList::load(&self.lab.tasks()) {
+                Ok(list) => HubReply::ok(serde_json::to_value(&list).unwrap()),
+                Err(e) => HubReply::err(e.to_string()),
+            },
+            HubRequest::TaskMove {
+                actor,
+                key,
+                status,
+                who,
+            } => {
+                match crate::host::task::move_task(&self.lab, &key, status, who.as_deref(), &actor)
+                {
+                    Ok(t) => HubReply::ok(serde_json::to_value(&t).unwrap()),
+                    Err(e) => HubReply::err(e),
+                }
+            }
+            HubRequest::TaskLog { actor, key, text } => {
+                match crate::host::task::log_note(&self.lab, &key, &text, &actor) {
+                    Ok(t) => HubReply::ok(serde_json::to_value(&t).unwrap()),
+                    Err(e) => HubReply::err(e),
+                }
+            }
+            HubRequest::TaskDetails {
+                actor,
+                key,
+                details,
+            } => match crate::host::task::set_details(&self.lab, &key, &details, &actor) {
+                Ok(t) => HubReply::ok(serde_json::to_value(&t).unwrap()),
+                Err(e) => HubReply::err(e),
+            },
+            HubRequest::TaskAssign {
+                actor,
+                key,
+                worker,
+                agent,
+            } => match crate::host::task::assign(
+                &self.lab,
+                &key,
+                worker.as_deref(),
+                agent.as_deref(),
+                &actor,
+            ) {
+                Ok(t) => HubReply::ok(serde_json::to_value(&t).unwrap()),
+                Err(e) => HubReply::err(e),
+            },
+            HubRequest::TaskPr { actor, key, pr } => {
+                match crate::host::task::add_merged_pr(&self.lab, &key, pr, &actor) {
+                    Ok(t) => HubReply::ok(serde_json::to_value(&t).unwrap()),
+                    Err(e) => HubReply::err(e),
+                }
+            }
+            HubRequest::TaskComment { actor, key, text } => {
+                match crate::host::task::add_comment(&self.lab, &key, &text, &actor) {
+                    Ok(t) => HubReply::ok(serde_json::to_value(&t).unwrap()),
+                    Err(e) => HubReply::err(e),
+                }
+            }
             HubRequest::SpecRequest { project, spec } => {
                 match super::project::handle_spec_request(&self.lab, &project, &spec) {
                     Ok(v) => HubReply::ok(

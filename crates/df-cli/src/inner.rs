@@ -159,6 +159,65 @@ pub fn project(cmd: crate::ProjectInnerCmd) -> Result<(), String> {
     Ok(())
 }
 
+pub fn task(cmd: crate::TaskCmd) -> Result<(), String> {
+    use crate::TaskCmd::*;
+    let created = matches!(&cmd, Create { .. });
+    let v = match cmd {
+        Create {
+            title,
+            description,
+            project,
+            repo,
+            parent,
+            queue,
+        } => call(InitRequest::TaskCreate {
+            title,
+            description,
+            project,
+            repo,
+            parent,
+            queue,
+        })?,
+        Move { key, status, who } => call(InitRequest::TaskMove {
+            key,
+            status: crate::host::task::parse_status(&status)?,
+            who,
+        })?,
+        Log { key, text } => call(InitRequest::TaskLog {
+            key,
+            text: text.join(" "),
+        })?,
+        Details { key, text } => call(InitRequest::TaskDetails {
+            key,
+            details: text.join(" "),
+        })?,
+        Assign { key, worker, agent } => call(InitRequest::TaskAssign { key, worker, agent })?,
+        Pr { key, pr } => call(InitRequest::TaskPr { key, pr })?,
+        Comment { key, text } => call(InitRequest::TaskComment {
+            key,
+            text: text.join(" "),
+        })?,
+        List { json } => {
+            let list: df_core::tasks::TaskList =
+                serde_json::from_value(call(InitRequest::TaskList)?)
+                    .map_err(|e| format!("bad task list: {e}"))?;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&list).unwrap_or_default()
+                );
+            } else {
+                print!("{}", crate::host::task::format_task_list(&list));
+            }
+            return Ok(());
+        }
+    };
+    let task: df_core::tasks::Task =
+        serde_json::from_value(v).map_err(|e| format!("bad task: {e}"))?;
+    crate::host::task::print_task(&task, created);
+    Ok(())
+}
+
 pub fn memory(cmd: crate::MemoryCmd) -> Result<(), String> {
     use crate::MemoryCmd::*;
     let v = match cmd {

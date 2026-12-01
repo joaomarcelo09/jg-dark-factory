@@ -2,6 +2,7 @@
 //! Native iced, no web view. It talks to the host service's files and sockets only.
 
 pub mod app;
+pub mod board_view;
 pub mod chat;
 pub mod data;
 pub mod failure;

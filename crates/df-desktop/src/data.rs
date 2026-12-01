@@ -51,6 +51,11 @@ impl Lab {
         df_core::model::Board::load(&self.paths.board()).unwrap_or_default()
     }
 
+    /// The lab's task list, the Board's cards.
+    pub fn tasks(&self) -> df_core::tasks::TaskList {
+        df_core::tasks::TaskList::load(&self.paths.tasks()).unwrap_or_default()
+    }
+
     pub fn roles(&self) -> RolesConfig {
         RolesConfig::load(&self.state.roles_toml()).unwrap_or_default()
     }
@@ -351,6 +356,28 @@ mod tests {
         assert!(none.model_offered(Role::Orchestrator));
         // An empty list is no evidence either: the harness may report no models at all.
         assert!(s.model_offered(Role::Orchestrator));
+    }
+
+    #[test]
+    fn the_task_list_is_read_from_the_lab_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = StatePaths::new(dir.path());
+        let lab = Lab {
+            paths: state.lab("main"),
+            state,
+        };
+        let list = df_core::tasks::TaskList {
+            tasks: vec![df_core::tasks::Task {
+                key: "DF-1".into(),
+                title: "Ship it".into(),
+                ..df_core::tasks::Task::default()
+            }],
+        };
+        std::fs::create_dir_all(&lab.paths.dir).unwrap();
+        list.save(&lab.paths.tasks()).unwrap();
+        let loaded = lab.tasks();
+        assert_eq!(loaded.tasks.len(), 1);
+        assert_eq!(loaded.tasks[0].title, "Ship it");
     }
 
     #[test]

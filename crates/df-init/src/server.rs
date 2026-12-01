@@ -116,6 +116,64 @@ fn hub_call(sup: &Supervisor, req: HubRequest) -> InitReply {
     }
 }
 
+/// Tasks are written by the host/user, the Orchestrator and the project's own Coordinator;
+/// workers and other Coordinators keep the read-only view they have of the board.
+fn task_writer(sup: &Supervisor, caller: &str, project: Option<&str>) -> Result<(), String> {
+    if caller == "host" {
+        return Ok(());
+    }
+    let Some(rec) = sup.record(caller) else {
+        return Err(format!(
+            "{caller} cannot write tasks; the Orchestrator and Coordinators can"
+        ));
+    };
+    match rec.role {
+        Role::Orchestrator => Ok(()),
+        Role::Coordinator if rec.project.as_deref() == project => Ok(()),
+        Role::Coordinator => Err(format!(
+            "{caller} cannot write tasks of project {}; its Coordinator or the Orchestrator can",
+            project.unwrap_or("")
+        )),
+        _ => Err(format!(
+            "{caller} cannot write tasks; the Orchestrator and Coordinators can"
+        )),
+    }
+}
+
+fn task_project(sup: &Supervisor, key: &str) -> Result<String, String> {
+    let r = hub_call(sup, HubRequest::TaskList);
+    if !r.ok {
+        return Err(r.error.unwrap_or_default());
+    }
+    let list: df_core::tasks::TaskList =
+        serde_json::from_value(r.data).map_err(|e| format!("bad task list: {e}"))?;
+    list.get(key)
+        .map(|t| t.project.clone())
+        .ok_or_else(|| format!("no task {key}"))
+}
+
+/// A task key write: a Coordinator may only touch the tasks of its own project.
+fn task_key_writer(sup: &Supervisor, caller: &str, key: &str) -> Result<(), String> {
+    if caller == "host" {
+        return Ok(());
+    }
+    let Some(rec) = sup.record(caller) else {
+        return Err(format!(
+            "{caller} cannot write tasks; the Orchestrator and Coordinators can"
+        ));
+    };
+    match rec.role {
+        Role::Orchestrator => Ok(()),
+        Role::Coordinator => {
+            let project = task_project(sup, key)?;
+            task_writer(sup, caller, Some(&project))
+        }
+        _ => Err(format!(
+            "{caller} cannot write tasks; the Orchestrator and Coordinators can"
+        )),
+    }
+}
+
 fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
     // Tracked: the init is pid 1 and its orphan reaper would otherwise steal git's exit status.
     let out = df_sandbox::exec::output_tracked(
@@ -304,6 +362,131 @@ pub fn handle(sup: &Arc<Supervisor>, caller: &str, req: InitRequest) -> InitRepl
         }
         InitRequest::ProjectList => {
             let r = hub_call(sup, HubRequest::ProjectList);
+            if !r.ok {
+                return Err(r.error.unwrap_or_default());
+            }
+            Ok(r.data)
+        }
+        InitRequest::TaskCreate {
+            title,
+            description,
+            project,
+            repo,
+            parent,
+            queue,
+        } => {
+            task_writer(sup, caller, Some(&project))?;
+            let r = hub_call(
+                sup,
+                HubRequest::TaskCreate {
+                    actor: caller.into(),
+                    title,
+                    description,
+                    project,
+                    repo,
+                    parent,
+                    queue,
+                },
+            );
+            if !r.ok {
+                return Err(r.error.unwrap_or_default());
+            }
+            Ok(r.data)
+        }
+        InitRequest::TaskList => {
+            let r = hub_call(sup, HubRequest::TaskList);
+            if !r.ok {
+                return Err(r.error.unwrap_or_default());
+            }
+            Ok(r.data)
+        }
+        InitRequest::TaskMove { key, status, who } => {
+            task_key_writer(sup, caller, &key)?;
+            let r = hub_call(
+                sup,
+                HubRequest::TaskMove {
+                    actor: caller.into(),
+                    key,
+                    status,
+                    who,
+                },
+            );
+            if !r.ok {
+                return Err(r.error.unwrap_or_default());
+            }
+            Ok(r.data)
+        }
+        InitRequest::TaskLog { key, text } => {
+            task_key_writer(sup, caller, &key)?;
+            let r = hub_call(
+                sup,
+                HubRequest::TaskLog {
+                    actor: caller.into(),
+                    key,
+                    text,
+                },
+            );
+            if !r.ok {
+                return Err(r.error.unwrap_or_default());
+            }
+            Ok(r.data)
+        }
+        InitRequest::TaskDetails { key, details } => {
+            task_key_writer(sup, caller, &key)?;
+            let r = hub_call(
+                sup,
+                HubRequest::TaskDetails {
+                    actor: caller.into(),
+                    key,
+                    details,
+                },
+            );
+            if !r.ok {
+                return Err(r.error.unwrap_or_default());
+            }
+            Ok(r.data)
+        }
+        InitRequest::TaskAssign { key, worker, agent } => {
+            task_key_writer(sup, caller, &key)?;
+            let r = hub_call(
+                sup,
+                HubRequest::TaskAssign {
+                    actor: caller.into(),
+                    key,
+                    worker,
+                    agent,
+                },
+            );
+            if !r.ok {
+                return Err(r.error.unwrap_or_default());
+            }
+            Ok(r.data)
+        }
+        InitRequest::TaskPr { key, pr } => {
+            task_key_writer(sup, caller, &key)?;
+            let r = hub_call(
+                sup,
+                HubRequest::TaskPr {
+                    actor: caller.into(),
+                    key,
+                    pr,
+                },
+            );
+            if !r.ok {
+                return Err(r.error.unwrap_or_default());
+            }
+            Ok(r.data)
+        }
+        InitRequest::TaskComment { key, text } => {
+            task_key_writer(sup, caller, &key)?;
+            let r = hub_call(
+                sup,
+                HubRequest::TaskComment {
+                    actor: caller.into(),
+                    key,
+                    text,
+                },
+            );
             if !r.ok {
                 return Err(r.error.unwrap_or_default());
             }

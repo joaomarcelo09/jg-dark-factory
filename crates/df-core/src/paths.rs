@@ -2,7 +2,8 @@
 //!
 //! Durable (survives turns, Stop, crashes and reboots; removed only by `lab destroy`):
 //! `labs/<lab>/root` (the container's `/lab`: projects, worktrees, agent homes, session stores,
-//! caches, memory), `specs/`, `mail/`, `audit.jsonl`, `usage.jsonl`, `board.json`, settings.
+//! caches, memory), `specs/`, `mail/`, `audit.jsonl`, `usage.jsonl`, `board.json`, `tasks.json`,
+//! settings.
 //! Throwaway: `labs/<lab>/run` (pid files and sockets), reclaimed on start when its owner is dead.
 
 use std::path::{Path, PathBuf};
@@ -118,6 +119,9 @@ impl LabPaths {
     }
     pub fn board(&self) -> PathBuf {
         self.dir.join("board.json")
+    }
+    pub fn tasks(&self) -> PathBuf {
+        self.dir.join("tasks.json")
     }
     pub fn mail(&self) -> PathBuf {
         self.dir.join("mail")

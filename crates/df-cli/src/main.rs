@@ -2,8 +2,8 @@
 //! container the same binary gives the Orchestrator and the Coordinators their team commands.
 
 use df_cli::{
-    BrokerCmd, LabCmd, MailCmd, MailInnerCmd, MemoryCmd, ProjectInnerCmd, RolesCmd, TeamCmd, host,
-    inner,
+    BrokerCmd, LabCmd, MailCmd, MailInnerCmd, MemoryCmd, ProjectInnerCmd, RolesCmd, TaskCmd,
+    TeamCmd, host, inner,
 };
 
 use std::path::PathBuf;
@@ -68,6 +68,9 @@ enum Cmd {
     Doctor,
     #[command(subcommand)]
     Project(ProjectCmd),
+    /// Read and write the lab's task cards.
+    #[command(subcommand)]
+    Task(TaskCmd),
     /// Post the daily summary to the chat now.
     Summary,
     #[command(subcommand)]
@@ -334,6 +337,8 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
                 reason,
             })?;
         }
+        Cmd::Task(c) if inside => inner::task(c)?,
+        Cmd::Task(c) => host::task::run(&labp, c)?,
         // Inside the lab a bare file name is a draft in /lab/spec-drafts.
         Cmd::Spec(SpecCmd::Lint { file }) if inside => {
             return spec_lint(&file, Some(df_core::paths::inside::SPEC_DRAFTS));

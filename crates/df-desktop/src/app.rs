@@ -2,19 +2,25 @@
 
 use std::time::Duration;
 
-use chrono::Local;
+use chrono::{Local, Utc};
 use df_core::roles::{HarnessId, Role};
 use df_core::settings::{Appearance, ThemeChoice};
 use df_core::status::{AgentState, AgentStatus, LabState, LabStatus};
+use df_core::tasks::{
+    ReviewDecision, Task as BoardTask, TaskColumn, TaskList, TaskStatus, TestStatus,
+    total_merged_prs,
+};
 use iced::theme::Base as _;
+use iced::widget::text::{Rich, Span, Wrapping};
 use iced::widget::{
-    Space, button, column, container, markdown, pick_list, responsive, row, rule, scrollable, text,
-    text_editor, text_input,
+    Space, button, column, container, markdown, opaque, pick_list, responsive, row, rule,
+    scrollable, stack, text, text_editor, text_input,
 };
 use iced::{
     Alignment, Background, Border, Element, Font, Length, Padding, Size, Subscription, Task, Theme,
 };
 
+use crate::board_view;
 use crate::chat::{self, Chat, Row as ChatRow};
 use crate::data::{AGENT_LOG_LINES, AgentLog, Lab, SettingsModel, last_error_detail};
 use crate::failure::{FailureDrawer, LogState};
@@ -44,6 +50,7 @@ pub enum Message {
     ToggleFold(String),
     ToggleArchive(String),
     OpenFailure(String),
+    OpenWorker(String),
     CloseFailure,
     FailureLog(String, Result<Option<AgentLog>, String>),
     LoadOlder,
@@ -67,6 +74,13 @@ pub enum Message {
     MemoryEditAction(text_editor::Action),
     MemorySave,
     MemoryForget(i64),
+    ShowOlderDone,
+    OpenTask(String),
+    CloseTask,
+    BoardProject(Option<String>),
+    BoardSearch(String),
+    Escape,
+    RefreshNow,
 }
 
 pub struct App {
@@ -74,6 +88,12 @@ pub struct App {
     pub tab: Tab,
     status: LabStatus,
     error_detail: Option<String>,
+    /// The Board's cards, re-read on the same tick as the rest of the lab state.
+    tasks: TaskList,
+    /// Whether Done shows every task instead of the newest page.
+    show_older_done: bool,
+    /// The Board's project scope and search, persisted in `desktop.toml`.
+    filter: board_view::Filter,
     pub chat: Chat,
     settings: SettingsModel,
     appearance: Appearance,
@@ -81,6 +101,8 @@ pub struct App {
     system_theme: iced::theme::Mode,
     /// The open failure drawer, keyed by agent name; `None` when closed.
     failure: Option<FailureDrawer>,
+    /// The open task drawer, keyed by the task key; `None` when closed.
+    task_drawer: Option<TaskDrawer>,
     notice: Option<String>,
     busy: bool,
     memory_query: String,
@@ -96,6 +118,35 @@ struct RunStatus {
     tone: theme::Tone,
 }
 
+/// The open Board task drawer: the task key, and its `details` Markdown parsed once so drawing
+/// the drawer never re-parses it.
+struct TaskDrawer {
+    key: String,
+    details_source: Option<String>,
+    details: markdown::Content,
+}
+
+impl TaskDrawer {
+    fn open(task: &BoardTask) -> TaskDrawer {
+        let mut drawer = TaskDrawer {
+            key: task.key.clone(),
+            details_source: None,
+            details: markdown::Content::new(),
+        };
+        drawer.sync(task);
+        drawer
+    }
+
+    /// Refreshes the parsed details when the task's `details` changed on disk.
+    fn sync(&mut self, task: &BoardTask) {
+        if self.details_source == task.details {
+            return;
+        }
+        self.details_source = task.details.clone();
+        self.details = markdown::Content::parse(task.details.as_deref().unwrap_or(""));
+    }
+}
+
 const CHAT_ID: &str = "chat";
 /// The status subscription's interval, shown in the Lab footer.
 const POLL_INTERVAL: Duration = Duration::from_millis(700);
@@ -104,6 +155,25 @@ const POLL_INTERVAL: Duration = Duration::from_millis(700);
 const STALE_AFTER: Duration = Duration::from_secs(6);
 /// Below this window width the Lab columns stack instead of sitting side by side.
 const NARROW_LAB_WIDTH: f32 = 1024.0;
+/// The Board's columns are at least this wide, with this gap between them.
+const BOARD_COLUMN_MIN_WIDTH: f32 = 300.0;
+const BOARD_GAP: f32 = 24.0;
+const BOARD_PADDING: f32 = 16.0;
+/// Below this width the Board scrolls horizontally instead of squeezing the columns.
+const BOARD_WIDE_MIN_WIDTH: f32 =
+    BOARD_COLUMN_MIN_WIDTH * 4.0 + BOARD_GAP * 3.0 + BOARD_PADDING * 2.0;
+/// The task drawer's width when it slides over the Board's right side.
+const TASK_DRAWER_WIDTH: f32 = 420.0;
+/// A card's title and latest-note line clamps.
+const CARD_TITLE_SIZE: f32 = 14.0;
+const CARD_TITLE_LINES: f32 = 2.0;
+const CARD_LOG_SIZE: f32 = 13.0;
+const CARD_LOG_LINES: f32 = 4.0;
+const CARD_LINE_HEIGHT: f32 = 1.3;
+const CARD_LOG_PADDING: u16 = 8;
+/// Longest project and worker names a chip shows before the ellipsis.
+const CARD_PROJECT_CHARS: usize = 14;
+const CARD_WORKER_CHARS: usize = 18;
 
 /// What a Copy action puts on the clipboard: the original Markdown for a message, only the code
 /// for a code block, the selected part in the Select view.
@@ -131,16 +201,25 @@ impl App {
                 .collect(),
             models: Default::default(),
         };
+        let appearance = lab.appearance();
+        let filter = board_view::Filter {
+            project: appearance.board_project.clone(),
+            query: appearance.board_query.clone(),
+        };
         let mut app = App {
-            appearance: lab.appearance(),
+            appearance,
             system_theme: iced::theme::Mode::None,
             lab,
             tab: Tab::Lab,
             status: LabStatus::default(),
             error_detail: None,
+            tasks: TaskList::default(),
+            show_older_done: false,
+            filter,
             chat: Chat::default(),
             settings,
             failure: None,
+            task_drawer: None,
             notice: None,
             busy: false,
             memory_query: String::new(),
@@ -173,6 +252,31 @@ impl App {
         self.failure.as_ref()
     }
 
+    /// The key of the open task drawer, if any.
+    pub fn task_drawer(&self) -> Option<&str> {
+        self.task_drawer.as_ref().map(|drawer| drawer.key.as_str())
+    }
+
+    /// The Board's task list as loaded on the last refresh.
+    pub fn tasks(&self) -> &TaskList {
+        &self.tasks
+    }
+
+    /// The Board's current project scope and search text.
+    pub fn board_filter(&self) -> &board_view::Filter {
+        &self.filter
+    }
+
+    /// The lab status as loaded on the last refresh.
+    pub fn status(&self) -> &LabStatus {
+        &self.status
+    }
+
+    /// The number the Board's Active Workers chip shows.
+    pub fn board_active_workers(&self) -> usize {
+        board_view::active_workers(&self.status.agents)
+    }
+
     fn snap_to_bottom(&mut self) -> Task<Message> {
         let offset = iced::widget::operation::RelativeOffset::START;
         self.last_scroll = Some(offset);
@@ -181,17 +285,36 @@ impl App {
 
     fn refresh(&mut self) {
         self.status = self.lab.status();
+        self.tasks = self.lab.tasks();
         // A drawer for a worker that left the lab (or the whole lab) closes itself.
         if let Some(drawer) = &self.failure
             && self.status.agent(&drawer.agent).is_none()
         {
             self.failure = None;
         }
+        // The task drawer is keyed by task key: it survives ticks but closes when the task is
+        // gone, and picks up a changed details document.
+        if let Some(drawer) = &mut self.task_drawer {
+            if let Some(task) = self.tasks.get(&drawer.key) {
+                drawer.sync(task);
+            } else {
+                self.task_drawer = None;
+            }
+        }
         self.error_detail = last_error_detail(&self.lab.paths, &self.status);
         self.chat.sync(&self.lab.conversation());
         if self.tab == Tab::Memory && self.editing.is_none() {
             self.memory = self.lab.memory(&self.memory_query).unwrap_or_default();
         }
+    }
+
+    /// Applies a Board scope/search change to the app and to `desktop.toml`, so it survives a
+    /// restart.
+    fn save_board_filter(&mut self, filter: board_view::Filter) {
+        self.filter = filter;
+        self.appearance.board_project = self.filter.project.clone();
+        self.appearance.board_query = self.filter.query.clone();
+        let _ = self.appearance.save(&self.lab.state.desktop_toml());
     }
 
     pub fn update(&mut self, m: Message) -> Task<Message> {
@@ -205,6 +328,9 @@ impl App {
             }
             Message::Tab(t) => {
                 self.tab = t;
+                if t != Tab::Board {
+                    self.task_drawer = None;
+                }
                 self.refresh();
             }
             Message::Composer(a) => self.chat.composer.perform(a),
@@ -237,6 +363,16 @@ impl App {
             Message::OpenFailure(agent) => {
                 self.failure = Some(FailureDrawer::open(agent.clone()));
                 // The log is read off the UI thread and is applied only to this drawer.
+                let lab = self.lab.clone();
+                let key = agent.clone();
+                return Task::perform(async move { lab.agent_log(&agent) }, move |result| {
+                    Message::FailureLog(key.clone(), result)
+                });
+            }
+            Message::OpenWorker(agent) => {
+                self.tab = Tab::Lab;
+                self.task_drawer = None;
+                self.failure = Some(FailureDrawer::open(agent.clone()));
                 let lab = self.lab.clone();
                 let key = agent.clone();
                 return Task::perform(async move { lab.agent_log(&agent) }, move |result| {
@@ -357,6 +493,41 @@ impl App {
                 self.notice = self.lab.memory_forget(id).err();
                 self.memory = self.lab.memory(&self.memory_query).unwrap_or_default();
             }
+            Message::ShowOlderDone => self.show_older_done = true,
+            Message::OpenTask(key) => {
+                if let Some(task) = self.tasks.get(&key) {
+                    self.task_drawer = Some(TaskDrawer::open(task));
+                }
+            }
+            Message::CloseTask => self.task_drawer = None,
+            Message::BoardProject(project) => {
+                let filter = board_view::Filter {
+                    project,
+                    ..self.filter.clone()
+                };
+                self.save_board_filter(filter);
+            }
+            Message::BoardSearch(query) => {
+                let filter = board_view::Filter {
+                    query,
+                    ..self.filter.clone()
+                };
+                self.save_board_filter(filter);
+            }
+            Message::Escape => {
+                if self.task_drawer.is_some() {
+                    self.task_drawer = None;
+                } else if self.failure.is_some() {
+                    self.failure = None;
+                } else if self.tab == Tab::Board && !self.filter.query.is_empty() {
+                    let filter = board_view::Filter {
+                        query: String::new(),
+                        ..self.filter.clone()
+                    };
+                    self.save_board_filter(filter);
+                }
+            }
+            Message::RefreshNow => self.refresh(),
         }
         Task::none()
     }
@@ -1004,29 +1175,927 @@ impl App {
         .into()
     }
 
+    /// The Board: a fixed scope bar, the four scrolling columns, then the status footer. The task
+    /// drawer, when open, slides over the Board's right side.
     fn view_board(&self) -> Element<'_, Message> {
-        let mut c = column![text("Board").size(22)].spacing(8).padding(16);
-        for p in self.lab.board().projects {
-            let reason = p
-                .blocked_reason
-                .as_ref()
-                .map(|r| format!(" — {r}"))
-                .unwrap_or_default();
-            c = c.push(
-                container(text(format!(
-                    "{}  ({})  v{}  {:?}{reason}  merged PRs: {}",
-                    p.name,
-                    p.repo,
-                    p.current_spec_version(),
-                    p.state,
-                    p.merged_prs.len()
-                )))
-                .padding(10)
-                .style(container::rounded_box)
-                .width(Length::Fill),
+        let filter = self.filter.clone();
+        let show_older_done = self.show_older_done;
+        let board = responsive(move |size| {
+            let board = board_view::build(&self.tasks, &filter, show_older_done);
+            self.view_board_layout(size, &board)
+        });
+        let page: Element<'_, Message> = column![
+            self.view_board_scope_bar(),
+            rule::horizontal(1),
+            container(board).height(Length::Fill),
+            rule::horizontal(1),
+            self.view_board_footer(),
+        ]
+        .height(Length::Fill)
+        .into();
+
+        match self
+            .task_drawer
+            .as_ref()
+            .and_then(|drawer| self.tasks.get(&drawer.key).map(|task| (drawer, task)))
+        {
+            Some((drawer, task)) => stack![
+                page,
+                row![
+                    Space::new().width(Length::Fill),
+                    opaque(self.view_task_drawer(drawer, task)),
+                ]
+                .width(Length::Fill)
+                .height(Length::Fill)
+            ]
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .into(),
+            None => page,
+        }
+    }
+
+    /// The scope bar: project chips with unfiltered counts, the search field, and the Active
+    /// Workers chip that opens the Lab.
+    fn view_board_scope_bar(&self) -> Element<'_, Message> {
+        let t = self.tokens();
+        let mut chips = row![].spacing(6).align_y(Alignment::Center);
+        chips = chips.push(
+            button(
+                text(format!("All Projects {}", self.tasks.tasks.len()))
+                    .font(theme::MONO)
+                    .size(11)
+                    .wrapping(Wrapping::None),
+            )
+            .padding([4, 10])
+            .style(theme::scope_chip(t.accent, self.filter.project.is_none()))
+            .on_press(Message::BoardProject(None)),
+        );
+        for chip in board_view::project_counts(&self.tasks) {
+            let selected = self.filter.project.as_deref() == Some(chip.project.as_str());
+            let label = format!(
+                "{} {}",
+                board_view::ellipsize(&chip.project, CARD_PROJECT_CHARS),
+                chip.count
+            );
+            chips = chips.push(
+                button(
+                    text(label)
+                        .font(theme::MONO)
+                        .size(11)
+                        .wrapping(Wrapping::None),
+                )
+                .padding([4, 10])
+                .style(theme::scope_chip(
+                    theme::project_color(t, &chip.project),
+                    selected,
+                ))
+                .on_press(Message::BoardProject(Some(chip.project))),
             );
         }
-        scrollable(c).into()
+
+        let search = text_input("Filter tasks, PRs, agents...", &self.filter.query)
+            .on_input(Message::BoardSearch)
+            .padding([5, 8])
+            .size(13)
+            .width(240);
+        let active = board_view::active_workers(&self.status.agents);
+        let active_workers = button(
+            text(format!("● {active} Active Workers"))
+                .font(theme::MONO)
+                .size(11)
+                .wrapping(Wrapping::None),
+        )
+        .padding([4, 10])
+        .style(theme::scope_chip(t.ok, false))
+        .on_press(Message::Tab(Tab::Lab));
+
+        let bar = row![
+            chips,
+            Space::new().width(Length::Fill),
+            search,
+            active_workers,
+        ]
+        .spacing(10)
+        .align_y(Alignment::Center);
+        container(bar)
+            .padding([8, 12])
+            .style(theme::panel_header)
+            .into()
+    }
+
+    /// The Board's status footer: orchestrator heartbeat, unique merged PRs, the last-sync age,
+    /// the real refresh interval, a manual refresh, and the stale marker when the writer stops.
+    fn view_board_footer(&self) -> Element<'_, Message> {
+        let t = self.tokens();
+        let now = Utc::now();
+        let online = orchestrator_online(self.status.updated.as_deref(), self.status.state, now);
+        let orchestrator = text(format!(
+            "● Orchestrator {}",
+            if online { "online" } else { "offline" }
+        ))
+        .font(theme::MONO)
+        .size(12)
+        .color(if online { t.ok } else { t.danger });
+        let total = text(format!(
+            "Total Merged PRs: {}",
+            total_merged_prs(&self.tasks.tasks)
+        ))
+        .font(theme::MONO)
+        .size(12)
+        .color(t.text_muted);
+        let sync = text(last_sync_label(self.status.updated.as_deref(), now))
+            .font(theme::MONO)
+            .size(12)
+            .color(t.text_muted);
+        let refresh = text(format!("Auto-refresh: {}", polling_label(POLL_INTERVAL)))
+            .font(theme::MONO)
+            .size(12)
+            .color(t.text_muted);
+        let mut footer = row![
+            orchestrator,
+            Space::new().width(Length::Fill),
+            total,
+            sync,
+            refresh,
+            button(text("Refresh").size(12))
+                .padding([2, 10])
+                .style(button::secondary)
+                .on_press(Message::RefreshNow),
+        ]
+        .spacing(16)
+        .align_y(Alignment::Center);
+        if let Some(age) =
+            last_sync_age_secs(self.status.updated.as_deref(), self.status.state, now)
+        {
+            footer = footer.push(
+                text(format!("stale · last sync {age}s ago"))
+                    .font(theme::MONO)
+                    .size(12)
+                    .color(t.warning),
+            );
+        }
+        container(footer)
+            .padding([6, 12])
+            .style(theme::panel_header)
+            .into()
+    }
+
+    /// Equal columns side by side on a wide window; fixed-width columns in a horizontal
+    /// scrollable on a narrow one.
+    fn view_board_layout(&self, size: Size, board: &board_view::Board<'_>) -> Element<'_, Message> {
+        let wide = size.width >= BOARD_WIDE_MIN_WIDTH;
+        let width = if wide {
+            Length::Fill
+        } else {
+            Length::Fixed(BOARD_COLUMN_MIN_WIDTH)
+        };
+        let columns: Vec<Element<'_, Message>> = board
+            .columns
+            .iter()
+            .map(|section| self.view_board_column(section, width))
+            .collect();
+        let content = row(columns).spacing(BOARD_GAP).height(Length::Fill);
+        if wide {
+            container(content)
+                .padding(BOARD_PADDING)
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .into()
+        } else {
+            // The row is wider than the window: scroll it sideways, never squeeze a column
+            // below the minimum width.
+            scrollable(container(content).padding(BOARD_PADDING))
+                .direction(scrollable::Direction::Horizontal(
+                    scrollable::Scrollbar::default(),
+                ))
+                .height(Length::Fill)
+                .width(Length::Fill)
+                .into()
+        }
+    }
+
+    /// One Board column: a fixed stage header and count, then its independently scrolling cards.
+    fn view_board_column(
+        &self,
+        section: &board_view::Column<'_>,
+        width: Length,
+    ) -> Element<'_, Message> {
+        let t = self.tokens();
+        let stage = theme::stage_color(t, section.column);
+        // Backlog is the neutral column: its title stays muted, not stage-coloured.
+        let title_color = if section.column == TaskColumn::Backlog {
+            t.text_muted
+        } else {
+            stage
+        };
+        let header = row![
+            container(Space::new().width(8.0).height(8.0)).style(theme::stage_dot(section.column)),
+            text(section.column.label().to_uppercase())
+                .font(Font {
+                    weight: iced::font::Weight::Bold,
+                    ..theme::MONO
+                })
+                .size(12)
+                .color(title_color)
+                .width(Length::Fill),
+            container(
+                text(section.count.to_string())
+                    .font(theme::MONO)
+                    .size(11)
+                    .color(t.text_muted),
+            )
+            .padding([1, 7])
+            .style(theme::badge),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center)
+        .padding([10, 12]);
+
+        let mut cards =
+            column(section.tasks.iter().map(|task| self.view_board_card(task))).spacing(8);
+        if section.column == TaskColumn::Done && section.hidden() > 0 {
+            cards = cards.push(
+                button(text(format!("Show older ({})", section.hidden())).size(12))
+                    .padding([6, 10])
+                    .width(Length::Fill)
+                    .style(button::secondary)
+                    .on_press(Message::ShowOlderDone),
+            );
+        }
+        let body: Element<'_, Message> = if section.tasks.is_empty() {
+            container(text("No tasks").size(13).color(t.text_muted))
+                .padding(12)
+                .width(Length::Fill)
+                .into()
+        } else {
+            scrollable(container(cards).padding(12))
+                .height(Length::Fill)
+                .width(Length::Fill)
+                .into()
+        };
+        container(column![header, rule::horizontal(1), body])
+            .width(width)
+            .height(Length::Fill)
+            .style(theme::board_column)
+            .into()
+    }
+
+    /// The rich card: badges, repo, title, latest log note, metrics and meta. Rows without
+    /// content are left out, and the whole card is a button for the future task drawer.
+    fn view_board_card(&self, task: &BoardTask) -> Element<'_, Message> {
+        let t = self.tokens();
+        let mut body = column![].spacing(7).width(Length::Fill);
+        if let Some(badges) = self.view_card_badges(task) {
+            body = body.push(badges);
+        }
+        if !task.repo.trim().is_empty() {
+            body = body.push(
+                button(
+                    container(
+                        text(task.repo.clone())
+                            .font(theme::MONO)
+                            .size(11)
+                            .color(t.text_muted)
+                            .wrapping(Wrapping::None),
+                    )
+                    .width(Length::Fill)
+                    .clip(true),
+                )
+                .padding(0)
+                .width(Length::Fill)
+                .style(button::text)
+                .on_press(Message::Link(repo_url(&task.repo))),
+            );
+        }
+        body = body.push(
+            container(
+                text(task.title.clone())
+                    .size(CARD_TITLE_SIZE)
+                    .line_height(CARD_LINE_HEIGHT)
+                    .color(t.text)
+                    .wrapping(Wrapping::Word)
+                    .width(Length::Fill),
+            )
+            .width(Length::Fill)
+            .height(Length::Fixed(
+                CARD_TITLE_SIZE * CARD_LINE_HEIGHT * CARD_TITLE_LINES,
+            ))
+            .clip(true),
+        );
+        if let Some(note) = task
+            .log
+            .last()
+            .filter(|entry| !entry.text.trim().is_empty())
+        {
+            body = body.push(self.view_card_log(&note.text));
+        }
+        body = body.push(self.view_card_metrics(task));
+        if let Some(meta) = self.view_card_meta(task) {
+            body = body.push(meta);
+        }
+        button(body)
+            .padding(12)
+            .width(Length::Fill)
+            .style(theme::board_card)
+            .on_press(Message::OpenTask(task.key.clone()))
+            .into()
+    }
+
+    /// The card's first row: project chip, version, and the sub-status pill on the right.
+    fn view_card_badges(&self, task: &BoardTask) -> Option<Element<'_, Message>> {
+        let t = self.tokens();
+        let mut left = row![].spacing(6).align_y(Alignment::Center);
+        let mut has_left = false;
+        if !task.project.trim().is_empty() {
+            left = left.push(
+                container(
+                    text(board_view::ellipsize(&task.project, CARD_PROJECT_CHARS))
+                        .font(theme::MONO)
+                        .size(11)
+                        .wrapping(Wrapping::None),
+                )
+                .padding([2, 6])
+                .style(theme::project_chip(&task.project)),
+            );
+            has_left = true;
+        }
+        if task.version > 0 {
+            left = left.push(
+                container(
+                    text(format!("v{}", task.version))
+                        .font(theme::MONO)
+                        .size(11)
+                        .color(t.text_muted),
+                )
+                .padding([2, 6])
+                .style(theme::badge),
+            );
+            has_left = true;
+        }
+
+        let status = board_view::status_pill(task);
+        if !has_left && status.is_none() {
+            return None;
+        }
+        let mut badges = row![].spacing(6).align_y(Alignment::Center);
+        if has_left {
+            badges = badges.push(container(left).width(Length::Fill).clip(true));
+        } else {
+            badges = badges.push(Space::new().width(Length::Fill));
+        }
+        if let Some(pill) = status {
+            badges = badges.push(
+                container(
+                    text(pill.label.to_string())
+                        .font(theme::MONO)
+                        .size(10)
+                        .wrapping(Wrapping::None),
+                )
+                .padding([2, 6])
+                .style(theme::pill(pill.tone)),
+            );
+        }
+        Some(badges.into())
+    }
+
+    /// The latest log note, mono on the log surface, with its status prefix in its own colour.
+    fn view_card_log(&self, note: &str) -> Element<'_, Message> {
+        let t = self.tokens();
+        let mut spans: Vec<Span<'static, (), Font>> = Vec::with_capacity(2);
+        match board_view::note_prefix(note) {
+            Some((len, tone)) => {
+                spans.push(Span::new(note[..len].to_string()).color(theme::tone_color(t, tone)));
+                if len < note.len() {
+                    spans.push(Span::new(note[len..].to_string()).color(t.text));
+                }
+            }
+            None => spans.push(Span::new(note.to_string()).color(t.text)),
+        }
+        container(
+            container(
+                Rich::<(), Message>::with_spans(spans)
+                    .size(CARD_LOG_SIZE)
+                    .line_height(CARD_LINE_HEIGHT)
+                    .font(theme::MONO)
+                    .wrapping(Wrapping::Word)
+                    .width(Length::Fill),
+            )
+            .height(Length::Fixed(
+                CARD_LOG_SIZE * CARD_LINE_HEIGHT * CARD_LOG_LINES,
+            ))
+            .width(Length::Fill)
+            .clip(true),
+        )
+        .padding(CARD_LOG_PADDING)
+        .width(Length::Fill)
+        .style(theme::log_block)
+        .into()
+    }
+
+    /// Merged PRs on the left, the assigned worker chip on the right.
+    fn view_card_metrics(&self, task: &BoardTask) -> Element<'_, Message> {
+        let t = self.tokens();
+        let count = task.merged_prs.len();
+        let merged_color = if count == 0 { t.text_muted } else { t.ok };
+        let mut metrics = row![
+            text(board_view::merged_prs_label(count))
+                .font(theme::MONO)
+                .size(11)
+                .color(merged_color)
+        ]
+        .align_y(Alignment::Center);
+        if let Some(worker) = task
+            .assigned_worker
+            .as_deref()
+            .filter(|worker| !worker.trim().is_empty())
+        {
+            metrics = metrics.push(Space::new().width(Length::Fill)).push(
+                button(
+                    container(
+                        text(board_view::ellipsize(worker, CARD_WORKER_CHARS))
+                            .font(theme::MONO)
+                            .size(11)
+                            .color(t.text)
+                            .wrapping(Wrapping::None),
+                    )
+                    .padding([2, 6])
+                    .style(theme::badge),
+                )
+                .padding(0)
+                .style(button::text)
+                .on_press(Message::OpenWorker(worker.to_string())),
+            );
+        }
+        metrics.into()
+    }
+
+    /// `Agent: <id>` on the left and the column's clock on the right; neither wraps.
+    fn view_card_meta(&self, task: &BoardTask) -> Option<Element<'_, Message>> {
+        let t = self.tokens();
+        let agent = task
+            .agent
+            .as_deref()
+            .filter(|agent| !agent.trim().is_empty());
+        let time = board_view::time_label(task, Utc::now());
+        if agent.is_none() && time.is_none() {
+            return None;
+        }
+
+        let mut meta = row![].spacing(8).align_y(Alignment::Center);
+        if let Some(agent) = agent {
+            meta = meta.push(
+                container(
+                    text(format!("Agent: {agent}"))
+                        .font(theme::MONO)
+                        .size(11)
+                        .color(t.text_muted)
+                        .wrapping(Wrapping::None),
+                )
+                .width(Length::Fill)
+                .clip(true),
+            );
+        } else {
+            meta = meta.push(Space::new().width(Length::Fill));
+        }
+        if let Some(time) = time {
+            meta = meta.push(
+                text(time)
+                    .font(theme::MONO)
+                    .size(11)
+                    .color(t.text_muted)
+                    .wrapping(Wrapping::None),
+            );
+        }
+        Some(meta.into())
+    }
+
+    /// The task detail drawer over the Board's right side: the task's own text, its scope, the
+    /// full log and comments, merged PRs, stage history with the time per stage, and the test and
+    /// review results with their findings.
+    fn view_task_drawer<'a>(
+        &'a self,
+        drawer: &'a TaskDrawer,
+        task: &'a BoardTask,
+    ) -> Element<'a, Message> {
+        let t = self.tokens();
+        let header = container(
+            row![
+                text(format!("TASK {}", task.key))
+                    .font(theme::MONO)
+                    .size(12)
+                    .color(t.text_muted),
+                Space::new().width(Length::Fill),
+                button(text("Close").size(12))
+                    .padding([2, 10])
+                    .on_press(Message::CloseTask)
+                    .style(button::secondary),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center),
+        )
+        .padding([8, 12])
+        .style(theme::panel_header);
+
+        let mut body = column![].spacing(12).padding(16);
+        body = body.push(text(task.title.clone()).size(20).color(t.text));
+
+        let mut status = row![
+            text(task.status.label())
+                .font(theme::MONO)
+                .size(11)
+                .color(status_color(t, task.status)),
+        ]
+        .spacing(6)
+        .align_y(Alignment::Center);
+        if let Some(pill) = board_view::status_pill(task) {
+            status = status.push(
+                container(
+                    text(pill.label.to_string())
+                        .font(theme::MONO)
+                        .size(10)
+                        .wrapping(Wrapping::None),
+                )
+                .padding([2, 6])
+                .style(theme::pill(pill.tone)),
+            );
+        }
+        body = body.push(status);
+
+        let mut facts = column![
+            self.detail_row("Project", text_or_dash(&task.project)),
+            self.detail_row("Repo", text_or_dash(&task.repo)),
+            self.detail_row("Version", version_label(task.version)),
+            self.detail_row(
+                "Worker",
+                text_or_dash(task.assigned_worker.as_deref().unwrap_or(""))
+            ),
+            self.detail_row("Agent", text_or_dash(task.agent.as_deref().unwrap_or(""))),
+        ]
+        .spacing(4);
+        if let Some(worktree) = task
+            .worktree
+            .as_deref()
+            .filter(|worktree| !worktree.trim().is_empty())
+        {
+            facts = facts.push(self.detail_row("Worktree", worktree.to_string()));
+        }
+        body = body.push(facts);
+
+        body = body.push(section_label("DESCRIPTION", t.text_muted));
+        let described = !task.description.trim().is_empty();
+        body = body.push(
+            text(if described {
+                task.description.clone()
+            } else {
+                "none".to_string()
+            })
+            .size(13)
+            .color(if described { t.text } else { t.text_muted })
+            .wrapping(Wrapping::Word),
+        );
+
+        body = body.push(section_label("DETAILS", t.text_muted));
+        if task
+            .details
+            .as_deref()
+            .is_some_and(|d| !d.trim().is_empty())
+        {
+            let settings = markdown::Settings::with_text_size(
+                13,
+                markdown::Style::from(&self.resolved_theme()),
+            );
+            let items: Vec<&markdown::Item> = drawer.details.items().iter().collect();
+            let viewer = ChatViewer;
+            body = body.push(markdown::view_with(items, settings, &viewer));
+        } else {
+            body = body.push(text("none").font(theme::MONO).size(12).color(t.text_muted));
+        }
+
+        let merged = task.merged_prs.len();
+        body = body.push(section_label("MERGED PRS", t.text_muted));
+        body = body.push(
+            text(board_view::merged_prs_label(merged))
+                .font(theme::MONO)
+                .size(12)
+                .color(if merged == 0 { t.text_muted } else { t.ok }),
+        );
+        if !task.merged_prs.is_empty() {
+            body = body.push(
+                row(task
+                    .merged_prs
+                    .iter()
+                    .map(|number| self.view_pr_link(task, *number)))
+                .spacing(10)
+                .align_y(Alignment::Center),
+            );
+        }
+
+        body = body.push(section_label(
+            &format!("LOG ({})", task.log.len()),
+            t.text_muted,
+        ));
+        body = body.push(self.view_task_log(task));
+
+        body = body.push(section_label(
+            &format!("COMMENTS ({})", task.comments.len()),
+            t.text_muted,
+        ));
+        if task.comments.is_empty() {
+            body = body.push(
+                text("no comments")
+                    .font(theme::MONO)
+                    .size(12)
+                    .color(t.text_muted),
+            );
+        } else {
+            for comment in &task.comments {
+                body = body.push(
+                    column![
+                        row![
+                            text(timestamp_text(&comment.at))
+                                .font(theme::MONO)
+                                .size(10)
+                                .color(t.text_muted)
+                                .wrapping(Wrapping::None),
+                            text(text_or_dash(&comment.who))
+                                .font(theme::MONO)
+                                .size(10)
+                                .color(t.text_muted)
+                                .wrapping(Wrapping::None),
+                        ]
+                        .spacing(8),
+                        text(comment.text.clone())
+                            .size(12)
+                            .color(t.text)
+                            .wrapping(Wrapping::Word),
+                    ]
+                    .spacing(2),
+                );
+            }
+        }
+
+        body = body.push(section_label(
+            &format!("STAGE HISTORY ({})", task.history.len()),
+            t.text_muted,
+        ));
+        let spans = board_view::stage_spans(task, Utc::now());
+        if spans.is_empty() {
+            body = body.push(
+                text("no stage history")
+                    .font(theme::MONO)
+                    .size(12)
+                    .color(t.text_muted),
+            );
+        } else {
+            for span in spans {
+                body = body.push(
+                    row![
+                        text(span.status.label())
+                            .font(theme::MONO)
+                            .size(11)
+                            .color(status_color(t, span.status))
+                            .wrapping(Wrapping::None),
+                        text(span.worker.unwrap_or_else(|| "-".into()))
+                            .font(theme::MONO)
+                            .size(10)
+                            .color(t.text_muted)
+                            .wrapping(Wrapping::None),
+                        text(timestamp_text(&span.at))
+                            .font(theme::MONO)
+                            .size(10)
+                            .color(t.text_muted)
+                            .wrapping(Wrapping::None),
+                        Space::new().width(Length::Fill),
+                        text(span.duration.unwrap_or_else(|| "-".into()))
+                            .font(theme::MONO)
+                            .size(11)
+                            .color(t.text)
+                            .wrapping(Wrapping::None),
+                    ]
+                    .spacing(8)
+                    .align_y(Alignment::Center),
+                );
+            }
+        }
+
+        body = body.push(section_label("TEST RESULT", t.text_muted));
+        body = body.push(self.view_test_result(task));
+        body = body.push(section_label("REVIEW RESULT", t.text_muted));
+        body = body.push(self.view_review_result(task));
+
+        container(
+            column![
+                header,
+                rule::horizontal(1),
+                scrollable(body).height(Length::Fill),
+            ]
+            .height(Length::Fill),
+        )
+        .width(Length::Fixed(TASK_DRAWER_WIDTH))
+        .height(Length::Fill)
+        .style(theme::task_drawer)
+        .into()
+    }
+
+    /// One merged-PR number: a GitHub pull-request link when the task has a repo, else plain text.
+    fn view_pr_link(&self, task: &BoardTask, number: u64) -> Element<'_, Message> {
+        let t = self.tokens();
+        let label = text(format!("#{number}"))
+            .font(theme::MONO)
+            .size(12)
+            .color(t.stage_review);
+        let repo = task.repo.trim();
+        if repo.is_empty() {
+            label.into()
+        } else {
+            button(label)
+                .padding(0)
+                .style(button::text)
+                .on_press(Message::Link(format!(
+                    "https://github.com/{repo}/pull/{number}"
+                )))
+                .into()
+        }
+    }
+
+    /// The full task log, oldest first and newest last, in a bounded mono scroller.
+    fn view_task_log(&self, task: &BoardTask) -> Element<'_, Message> {
+        let t = self.tokens();
+        if task.log.is_empty() {
+            return text("no log entries")
+                .font(theme::MONO)
+                .size(12)
+                .color(t.text_muted)
+                .into();
+        }
+        let mut lines = column![].spacing(8);
+        for entry in &task.log {
+            lines = lines.push(
+                column![
+                    row![
+                        text(timestamp_text(&entry.at))
+                            .font(theme::MONO)
+                            .size(10)
+                            .color(t.text_muted)
+                            .wrapping(Wrapping::None),
+                        text(text_or_dash(&entry.who))
+                            .font(theme::MONO)
+                            .size(10)
+                            .color(t.text_muted)
+                            .wrapping(Wrapping::None),
+                    ]
+                    .spacing(8),
+                    text(entry.text.clone())
+                        .font(theme::MONO)
+                        .size(12)
+                        .color(t.text)
+                        .wrapping(Wrapping::Word),
+                ]
+                .spacing(2),
+            );
+        }
+        container(scrollable(lines).height(Length::Fixed(200.0)))
+            .padding(8)
+            .width(Length::Fill)
+            .style(theme::log_block)
+            .into()
+    }
+
+    /// The current test result, or a muted "no test result".
+    fn view_test_result(&self, task: &BoardTask) -> Element<'_, Message> {
+        let t = self.tokens();
+        let Some(result) = &task.test_result else {
+            return text("no test result")
+                .font(theme::MONO)
+                .size(12)
+                .color(t.text_muted)
+                .into();
+        };
+        let (label, color) = match result.status {
+            TestStatus::Pass => ("PASS", t.ok),
+            TestStatus::Fail => ("FAIL", t.danger),
+        };
+        let mut body = column![
+            row![
+                text(label)
+                    .font(theme::MONO)
+                    .size(12)
+                    .color(color)
+                    .wrapping(Wrapping::None),
+                text(text_or_dash(result.worker.as_deref().unwrap_or("")))
+                    .font(theme::MONO)
+                    .size(10)
+                    .color(t.text_muted)
+                    .wrapping(Wrapping::None),
+                Space::new().width(Length::Fill),
+                text(timestamp_text(&result.at))
+                    .font(theme::MONO)
+                    .size(10)
+                    .color(t.text_muted)
+                    .wrapping(Wrapping::None),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center),
+        ]
+        .spacing(4);
+        if !result.summary.trim().is_empty() {
+            body = body.push(text(result.summary.clone()).size(12).color(t.text));
+        }
+        for failure in &result.failures {
+            body = body.push(
+                text(format!("• {failure}"))
+                    .font(theme::MONO)
+                    .size(11)
+                    .color(t.danger)
+                    .wrapping(Wrapping::Word),
+            );
+        }
+        body.into()
+    }
+
+    /// The current review result with every finding: severity, location, problem and action.
+    fn view_review_result(&self, task: &BoardTask) -> Element<'_, Message> {
+        let t = self.tokens();
+        let Some(result) = &task.review_result else {
+            return text("no review result")
+                .font(theme::MONO)
+                .size(12)
+                .color(t.text_muted)
+                .into();
+        };
+        let (label, color) = match result.decision {
+            ReviewDecision::Approved => ("APPROVED", t.ok),
+            ReviewDecision::Changes => ("CHANGES REQUESTED", t.warning),
+        };
+        let mut body = column![
+            row![
+                text(label)
+                    .font(theme::MONO)
+                    .size(12)
+                    .color(color)
+                    .wrapping(Wrapping::None),
+                text(text_or_dash(result.worker.as_deref().unwrap_or("")))
+                    .font(theme::MONO)
+                    .size(10)
+                    .color(t.text_muted)
+                    .wrapping(Wrapping::None),
+                Space::new().width(Length::Fill),
+                text(timestamp_text(&result.at))
+                    .font(theme::MONO)
+                    .size(10)
+                    .color(t.text_muted)
+                    .wrapping(Wrapping::None),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center),
+        ]
+        .spacing(6);
+        if result.findings.is_empty() {
+            body = body.push(
+                text("no findings")
+                    .font(theme::MONO)
+                    .size(12)
+                    .color(t.text_muted),
+            );
+        }
+        for finding in &result.findings {
+            let severity = if finding.critical {
+                ("CRITICAL", t.danger)
+            } else {
+                ("FINDING", t.warning)
+            };
+            let mut item = column![
+                row![
+                    text(severity.0)
+                        .font(theme::MONO)
+                        .size(10)
+                        .color(severity.1)
+                        .wrapping(Wrapping::None),
+                    text(text_or_dash(&finding.location))
+                        .font(theme::MONO)
+                        .size(10)
+                        .color(t.text_muted)
+                        .wrapping(Wrapping::Word),
+                ]
+                .spacing(6),
+                text(finding.problem.clone())
+                    .size(12)
+                    .color(t.text)
+                    .wrapping(Wrapping::Word),
+            ]
+            .spacing(2);
+            if !finding.required_action.trim().is_empty() {
+                item = item.push(
+                    text(format!("required: {}", finding.required_action))
+                        .size(11)
+                        .color(t.text_muted)
+                        .wrapping(Wrapping::Word),
+                );
+            }
+            body = body.push(item);
+        }
+        body.into()
     }
 
     /// The scrolling message list and the "new messages" pill in the Lab's conversation column.
@@ -1363,14 +2432,9 @@ impl App {
     }
 
     pub fn subscription(&self) -> Subscription<Message> {
-        let ticks = iced::time::every(POLL_INTERVAL).map(|_| Message::Tick);
-        let theme = iced::system::theme_changes().map(Message::SystemTheme);
-        if self.failure.is_none() {
-            return Subscription::batch([ticks, theme]);
-        }
         Subscription::batch([
-            ticks,
-            theme,
+            iced::time::every(POLL_INTERVAL).map(|_| Message::Tick),
+            iced::system::theme_changes().map(Message::SystemTheme),
             iced::event::listen_with(escape_event),
         ])
     }
@@ -1390,13 +2454,56 @@ impl App {
     }
 }
 
-/// An uppercase mono section label of the failure drawer.
+/// An uppercase mono section label of a drawer.
 fn section_label(label: &str, color: iced::Color) -> Element<'static, Message> {
     text(label.to_string())
         .font(theme::MONO)
         .size(11)
         .color(color)
         .into()
+}
+
+/// `value` when it has text, else `-`, for the drawer's field rows.
+fn text_or_dash(value: &str) -> String {
+    if value.trim().is_empty() {
+        "-".to_string()
+    } else {
+        value.to_string()
+    }
+}
+
+/// The whole spec/revision number, or `-` when the task has none.
+fn version_label(version: usize) -> String {
+    if version == 0 {
+        "-".to_string()
+    } else {
+        format!("v{version}")
+    }
+}
+
+/// The stage colour of a task status, matching the column header it belongs to.
+fn status_color(tokens: &theme::Tokens, status: TaskStatus) -> iced::Color {
+    match status {
+        TaskStatus::Backlog | TaskStatus::OnQueue => tokens.stage_backlog,
+        TaskStatus::Working => tokens.stage_progress,
+        TaskStatus::Testing | TaskStatus::Review => tokens.stage_review,
+        TaskStatus::ToCommit
+        | TaskStatus::ToPush
+        | TaskStatus::ToOpenPr
+        | TaskStatus::ToMerge
+        | TaskStatus::Done => tokens.stage_done,
+    }
+}
+
+/// A stored RFC 3339 timestamp in local time, or the raw text when it does not parse.
+fn timestamp_text(value: &str) -> String {
+    chrono::DateTime::parse_from_rfc3339(value)
+        .map(|time| {
+            time.with_timezone(&Local)
+                .format("%Y-%m-%d %H:%M")
+                .to_string()
+        })
+        .unwrap_or_else(|_| value.to_string())
 }
 
 /// The lab's last turn error when its first word is this agent; another worker's error is not
@@ -1407,13 +2514,14 @@ pub fn turn_error_for<'a>(agent: &str, status: &'a LabStatus) -> Option<&'a str>
     (who == agent).then_some(error)
 }
 
-/// Esc closes the failure drawer.
+/// Esc closes the task drawer, then the failure drawer, or clears the Board search when no
+/// drawer is open.
 fn escape_message(event: &iced::keyboard::Event) -> Option<Message> {
     match event {
         iced::keyboard::Event::KeyPressed {
             key: iced::keyboard::Key::Named(iced::keyboard::key::Named::Escape),
             ..
-        } => Some(Message::CloseFailure),
+        } => Some(Message::Escape),
         _ => None,
     }
 }
@@ -1443,6 +2551,15 @@ pub fn polling_label(interval: Duration) -> String {
     }
 }
 
+/// How long ago an RFC 3339 timestamp was; `None` when missing or malformed.
+fn timestamp_age(
+    value: Option<&str>,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Option<chrono::Duration> {
+    let when = value.and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())?;
+    Some(now.signed_duration_since(when))
+}
+
 /// The last status update is older than [`STALE_AFTER`]; a stopped lab writes no status at all,
 /// so it is never stale.
 pub fn is_stale(
@@ -1453,11 +2570,42 @@ pub fn is_stale(
     if matches!(state, LabState::Stopped) {
         return false;
     }
-    let Some(updated) = updated.and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok()) else {
+    timestamp_age(updated, now)
+        .is_some_and(|age| age.num_milliseconds() > STALE_AFTER.as_millis() as i64)
+}
+
+/// The orchestrator counts as online while the status it writes is within the same stale window
+/// the Lab footer uses. A stopped or killed lab is offline even though it writes no status.
+pub fn orchestrator_online(
+    updated: Option<&str>,
+    state: LabState,
+    now: chrono::DateTime<chrono::Utc>,
+) -> bool {
+    if matches!(state, LabState::Stopped | LabState::Killed) {
         return false;
-    };
-    let age = now.signed_duration_since(updated);
-    age.num_milliseconds() > STALE_AFTER.as_millis() as i64
+    }
+    timestamp_age(updated, now)
+        .is_some_and(|age| age.num_milliseconds() <= STALE_AFTER.as_millis() as i64)
+}
+
+/// The age of the last status sync when the footer should warn about it, in whole seconds.
+pub fn last_sync_age_secs(
+    updated: Option<&str>,
+    state: LabState,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Option<i64> {
+    if !is_stale(updated, state, now) {
+        return None;
+    }
+    timestamp_age(updated, now).map(|age| age.num_seconds().max(0))
+}
+
+/// The footer's last-sync item: always shown, and `—` until the lab writes a status.
+fn last_sync_label(updated: Option<&str>, now: chrono::DateTime<chrono::Utc>) -> String {
+    timestamp_age(updated, now).map_or_else(
+        || "Last sync: —".to_string(),
+        |age| format!("Last sync: {}s ago", age.num_seconds().max(0)),
+    )
 }
 
 /// The app's theme from the appearance setting (`None`: follow the system).
@@ -1532,6 +2680,11 @@ fn host_availability(h: HarnessId) -> df_harness::Availability {
             Err(reason) => df_harness::Availability::NotLoggedIn { binary, reason },
         },
     }
+}
+
+/// The GitHub page a Board card's repo line opens.
+pub fn repo_url(repo: &str) -> String {
+    format!("https://github.com/{repo}")
 }
 
 /// Links open in the browser; lab paths open in the file manager; PR references on GitHub.
@@ -1677,6 +2830,114 @@ mod tests {
     }
 
     #[test]
+    fn the_orchestrator_is_online_while_its_status_is_fresh() {
+        let now = chrono::Utc::now();
+        let fresh = (now - chrono::Duration::seconds(3)).to_rfc3339();
+        let old = (now - chrono::Duration::seconds(30)).to_rfc3339();
+        assert!(orchestrator_online(Some(&fresh), LabState::Running, now));
+        assert!(!orchestrator_online(Some(&old), LabState::Running, now));
+        assert!(!orchestrator_online(None, LabState::Running, now));
+        assert!(!orchestrator_online(Some(&fresh), LabState::Stopped, now));
+        assert!(!orchestrator_online(Some(&fresh), LabState::Killed, now));
+        assert!(!orchestrator_online(
+            Some("not a timestamp"),
+            LabState::Running,
+            now
+        ));
+    }
+
+    #[test]
+    fn the_footer_reports_the_age_of_a_stale_sync_only_when_stale() {
+        let now = chrono::Utc::now();
+        let old = (now - chrono::Duration::seconds(9)).to_rfc3339();
+        assert_eq!(
+            last_sync_age_secs(Some(&old), LabState::Running, now),
+            Some(9)
+        );
+        assert_eq!(last_sync_age_secs(Some(&old), LabState::Stopped, now), None);
+        assert_eq!(last_sync_age_secs(None, LabState::Running, now), None);
+    }
+
+    #[test]
+    fn the_footer_always_shows_the_last_sync_age() {
+        let now = chrono::Utc::now();
+        let fresh = (now - chrono::Duration::milliseconds(2500)).to_rfc3339();
+        let old = (now - chrono::Duration::seconds(9)).to_rfc3339();
+        assert_eq!(last_sync_label(Some(&fresh), now), "Last sync: 2s ago");
+        assert_eq!(last_sync_label(Some(&old), now), "Last sync: 9s ago");
+        assert_eq!(last_sync_label(None, now), "Last sync: —");
+        assert_eq!(
+            last_sync_label(Some("not a timestamp"), now),
+            "Last sync: —"
+        );
+    }
+
+    #[test]
+    fn the_card_repo_link_targets_github_and_the_worker_chip_opens_the_lab() {
+        assert_eq!(repo_url("acme/widgets"), "https://github.com/acme/widgets");
+
+        let dir = tempfile::tempdir().unwrap();
+        let state = df_core::paths::StatePaths::new(dir.path());
+        let lab = Lab {
+            paths: state.lab("main"),
+            state,
+        };
+        let (mut app, _) = App::with_lab(lab);
+        app.tab = Tab::Board;
+
+        let _ = app.update(Message::OpenWorker("coder-1".into()));
+        assert_eq!(app.tab, Tab::Lab);
+        assert_eq!(
+            app.failure_drawer().map(|drawer| drawer.agent.as_str()),
+            Some("coder-1")
+        );
+    }
+
+    #[test]
+    fn the_board_scope_and_search_load_from_desktop_toml() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = df_core::paths::StatePaths::new(dir.path());
+        let appearance = Appearance {
+            board_project: Some("toy".into()),
+            board_query: "parser".into(),
+            ..Appearance::default()
+        };
+        appearance.save(&state.desktop_toml()).unwrap();
+        let lab = Lab {
+            paths: state.lab("main"),
+            state,
+        };
+        let (app, _) = App::with_lab(lab);
+        assert_eq!(app.filter.project.as_deref(), Some("toy"));
+        assert_eq!(app.filter.query, "parser");
+    }
+
+    #[test]
+    fn a_scope_change_and_search_are_saved_and_escape_clears_only_the_search() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = df_core::paths::StatePaths::new(dir.path());
+        let lab = Lab {
+            paths: state.lab("main"),
+            state,
+        };
+        let (mut app, _) = App::with_lab(lab);
+        app.tab = Tab::Board;
+
+        let _ = app.update(Message::BoardProject(Some("toy".into())));
+        let _ = app.update(Message::BoardSearch("parser".into()));
+        let saved = Appearance::load(&app.lab.state.desktop_toml());
+        assert_eq!(saved.board_project.as_deref(), Some("toy"));
+        assert_eq!(saved.board_query, "parser");
+
+        let _ = app.update(Message::Escape);
+        assert_eq!(app.filter.project.as_deref(), Some("toy"));
+        assert_eq!(app.filter.query, "");
+        let saved = Appearance::load(&app.lab.state.desktop_toml());
+        assert_eq!(saved.board_project.as_deref(), Some("toy"));
+        assert_eq!(saved.board_query, "");
+    }
+
+    #[test]
     fn system_theme_tokens_match_the_resolved_theme() {
         let system = Appearance {
             theme: ThemeChoice::System,
@@ -1718,10 +2979,7 @@ mod tests {
             repeat: false,
         };
         let event = press(Key::Named(key::Named::Escape));
-        assert!(matches!(
-            escape_message(&event),
-            Some(Message::CloseFailure)
-        ));
+        assert!(matches!(escape_message(&event), Some(Message::Escape)));
         // The subscription must close even when a focused editor captured the key.
         assert!(matches!(
             escape_event(
@@ -1729,7 +2987,7 @@ mod tests {
                 iced::event::Status::Captured,
                 iced::window::Id::unique()
             ),
-            Some(Message::CloseFailure)
+            Some(Message::Escape)
         ));
         assert!(escape_message(&press(Key::Character("x".into()))).is_none());
     }
