@@ -382,14 +382,30 @@ impl Hub {
                     Err(e) => HubReply::err(e),
                 }
             }
-            HubRequest::ProjectRequest { link } => {
-                match super::project::handle_project_request(&self.lab, &link, None) {
+            HubRequest::ProjectRequest { link, name, spec } => {
+                match super::project::handle_project_request_with(
+                    &self.lab,
+                    &link,
+                    name.as_deref(),
+                    spec.as_deref(),
+                    None,
+                ) {
                     Ok(p) => {
                         HubReply::ok(json!({"project": p.name, "repo": p.repo, "state": p.state}))
                     }
                     Err(e) => HubReply::err(e),
                 }
             }
+            HubRequest::ProjectRemove { actor, project } => {
+                match super::project::remove(&self.lab, &project, &actor) {
+                    Ok(removed) => HubReply::ok(json!({"project": project, "removed": removed})),
+                    Err(e) => HubReply::err(e),
+                }
+            }
+            HubRequest::ProjectList => match df_core::model::Board::load(&self.lab.board()) {
+                Ok(b) => HubReply::ok(serde_json::to_value(&b).unwrap()),
+                Err(e) => HubReply::err(e.to_string()),
+            },
             HubRequest::SpecRequest { project, spec } => {
                 match super::project::handle_spec_request(&self.lab, &project, &spec) {
                     Ok(v) => HubReply::ok(

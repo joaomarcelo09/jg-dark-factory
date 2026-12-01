@@ -480,3 +480,61 @@ fn delivering_a_project_stops_its_coordinator() {
     assert_eq!(lab.agent_state("coordinator-other"), Some(AgentState::Idle));
     assert!(audit_actions(&lab).iter().any(|a| a == "project_state"));
 }
+
+#[test]
+fn the_orchestrator_removes_a_project_and_its_team() {
+    let lab = Lab::new("remove");
+    let mut board = df_core::model::Board::default();
+    for name in ["toy", "other"] {
+        board.projects.push(df_core::model::Project {
+            name: name.into(),
+            repo: format!("acme/{name}"),
+            spec_sha256: "x".into(),
+            specs: Vec::new(),
+            state: df_core::model::ProjectState::InProgress,
+            blocked_reason: None,
+            coordinator: None,
+            queued: chrono::Utc::now().to_rfc3339(),
+            delivered: None,
+            merged_prs: vec![],
+        });
+    }
+    board.save(&lab.paths.board()).unwrap();
+    let clone = lab.paths.projects().join("toy/repo");
+    std::fs::create_dir_all(&clone).unwrap();
+    std::fs::write(clone.join("README"), "toy").unwrap();
+    lab.start();
+    coordinator(&lab, "toy");
+    coordinator(&lab, "other");
+    // Every agent can read the board from inside the lab.
+    let (out, err, code) = lab.inside("coordinator-other", "dark-factory project list");
+    assert_eq!(code, Some(0), "{err}");
+    assert!(out.contains("toy") && out.contains("acme/other"), "{out}");
+    // Only the Orchestrator removes a project.
+    let (_, err, code) = lab.inside("coordinator-other", "dark-factory project remove toy");
+    assert_ne!(code, Some(0));
+    assert!(err.contains("only the Orchestrator"), "{err}");
+    let (out, err, code) = lab.inside("orchestrator", "dark-factory project remove toy");
+    assert_eq!(code, Some(0), "{err}");
+    assert!(out.contains("coordinator-toy"), "{out}");
+    // Its team is stopped, its files are gone, the other team keeps running.
+    assert_eq!(
+        lab.agent_state("coordinator-toy"),
+        Some(AgentState::Stopped)
+    );
+    assert_eq!(lab.agent_state("coordinator-other"), Some(AgentState::Idle));
+    let board = df_core::model::Board::load(&lab.paths.board()).unwrap();
+    assert!(board.get("toy").is_none() && board.get("other").is_some());
+    assert!(!lab.paths.projects().join("toy").exists());
+    let audit = std::fs::read_to_string(lab.paths.audit()).unwrap();
+    assert!(
+        audit
+            .lines()
+            .any(|l| l.contains(r#""action":"project_removed""#)
+                && l.contains(r#""actor":"orchestrator""#)),
+        "{audit}"
+    );
+    let (_, err, code) = lab.inside("orchestrator", "dark-factory project remove toy");
+    assert_ne!(code, Some(0));
+    assert!(err.contains("no project toy"), "{err}");
+}

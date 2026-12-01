@@ -65,10 +65,23 @@ pub enum InitRequest {
         state: String,
         reason: Option<String>,
     },
-    /// Asks the host to register and clone a project from a GitHub link (Orchestrator).
+    /// Asks the host to register and clone a project from a GitHub link (Orchestrator), named
+    /// after the repository unless `name` is given, with a generated registration spec unless
+    /// `spec` names a draft.
     ProjectRequest {
         link: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        spec: Option<String>,
     },
+    /// Removes a project from the lab: stops its team, then the host drops it from the board and
+    /// deletes its clone, worktrees, broker mirror and build cache (Orchestrator).
+    ProjectRemove {
+        project: String,
+    },
+    /// The board (any agent).
+    ProjectList,
     /// Asks the host to add a spec version to a project from a file under `/lab/specs`
     /// (Orchestrator).
     SpecRequest {

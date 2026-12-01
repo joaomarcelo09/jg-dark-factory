@@ -2006,6 +2006,22 @@ impl Supervisor {
         Ok(())
     }
 
+    /// Stops every running agent of a project on `by`'s request. Returns their names.
+    pub fn stop_project(self: &Arc<Self>, project: &str, by: &str) -> Vec<String> {
+        let names: Vec<String> = self
+            .lock()
+            .table
+            .agents
+            .values()
+            .filter(|r| r.project.as_deref() == Some(project) && r.state.is_alive())
+            .map(|r| r.name.clone())
+            .collect();
+        for n in &names {
+            let _ = self.team_stop(n, false, by);
+        }
+        names
+    }
+
     /// Stops a live agent once it is idle: used when its project is delivered or cancelled, from
     /// inside the agent's own last turn. Gives up after an hour of work.
     pub fn stop_when_idle(self: &Arc<Self>, name: &str) {

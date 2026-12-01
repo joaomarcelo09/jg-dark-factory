@@ -309,18 +309,38 @@ pub fn generate_registration_spec(name: &str, repo: &str) -> String {
 }
 
 /// Handles a project request from chat: validates the link, generates the registration spec,
-/// registers and clones the project. A failure is mailed to the Orchestrator.
+/// registers and clones the project.
 pub fn handle_project_request(
     lab: &LabPaths,
     link: &str,
     clone_from: Option<&str>,
 ) -> Result<Project, String> {
+    handle_project_request_with(lab, link, None, None, clone_from)
+}
+
+/// A project request with the Orchestrator's own choices: the project `name` (default: the
+/// repository's) and its first spec, a draft (default: a generated registration spec).
+pub fn handle_project_request_with(
+    lab: &LabPaths,
+    link: &str,
+    name: Option<&str>,
+    spec: Option<&str>,
+    clone_from: Option<&str>,
+) -> Result<Project, String> {
     let result = (|| {
         let repo = parse_repo_link(link)?;
-        let name = project_name_from_repo(&repo)?;
+        let name = match name {
+            Some(n) => n.to_string(),
+            None => project_name_from_repo(&repo)?,
+        };
         let board = Board::load(&lab.board()).map_err(|e| e.to_string())?;
         if board.get(&name).is_some() {
             return Err(format!("project {name} is already on the board"));
+        }
+        if let Some(spec) = spec {
+            let path = resolve_spec(lab, spec);
+            check_spec_path(lab, &path)?;
+            return add(lab, &name, &repo, &path, clone_from);
         }
         let dir = lab.dir.join("intake");
         std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
@@ -333,6 +353,45 @@ pub fn handle_project_request(
     })();
     // The caller gets any error in its reply; it is not mailed again later.
     result
+}
+
+/// Removes a project from the lab: its board entry, clone and worktrees, broker mirror and build
+/// cache. Its frozen specs (shared by hash) and its memory entries are kept. Returns what was
+/// removed.
+pub fn remove(lab: &LabPaths, name: &str, actor: &str) -> Result<Vec<String>, String> {
+    if !df_core::paths::valid_name(name) {
+        return Err(format!("invalid project name \"{name}\""));
+    }
+    let mut board = Board::load(&lab.board()).map_err(|e| e.to_string())?;
+    let before = board.projects.len();
+    board.projects.retain(|p| p.name != name);
+    if board.projects.len() == before {
+        return Err(format!("no project {name}"));
+    }
+    board.save(&lab.board()).map_err(|e| e.to_string())?;
+    let mut removed = vec!["board entry".to_string()];
+    for (what, dir) in [
+        ("clone and worktrees", lab.projects().join(name)),
+        (
+            "broker mirror",
+            lab.dir.join("broker").join(format!("{name}.git")),
+        ),
+        ("build cache", lab.cache().join("target").join(name)),
+    ] {
+        if dir.exists() {
+            std::fs::remove_dir_all(&dir)
+                .map_err(|e| format!("cannot delete {}: {e}", dir.display()))?;
+            removed.push(what.to_string());
+        }
+    }
+    df_core::audit::AuditLog::new(lab.audit())
+        .append(
+            actor,
+            "project_removed",
+            serde_json::json!({"project": name, "removed": removed}),
+        )
+        .ok();
+    Ok(removed)
 }
 
 pub fn set_state(

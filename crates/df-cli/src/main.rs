@@ -124,6 +124,17 @@ enum ProjectCmd {
     /// Ask the host to register and clone a project from a GitHub link (SSH or HTTPS).
     Request {
         link: String,
+        /// Project name (default: the repository's name).
+        #[arg(long)]
+        name: Option<String>,
+        /// First spec: a draft in /lab/spec-drafts (default: a generated registration spec).
+        #[arg(long)]
+        spec: Option<String>,
+    },
+    /// Remove a project: stop its team, drop it from the board, delete its clone, worktrees,
+    /// broker mirror and build cache. Frozen specs and memory are kept.
+    Remove {
+        project: String,
     },
     /// Add a spec version to a project from a file under the lab's specs directory.
     AddVersion {
@@ -290,12 +301,19 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
             }
             inner::project(ProjectInnerCmd::Clone { project })?;
         }
-        Cmd::Project(ProjectCmd::Request { link }) => {
+        Cmd::Project(ProjectCmd::Request { link, name, spec }) => {
             if !inside {
                 host_init_socket(&state, &cli.lab);
             }
-            inner::project(ProjectInnerCmd::Request { link })?;
+            inner::project(ProjectInnerCmd::Request { link, name, spec })?;
         }
+        Cmd::Project(ProjectCmd::Remove { project }) => {
+            if !inside {
+                host_init_socket(&state, &cli.lab);
+            }
+            inner::project(ProjectInnerCmd::Remove { project })?;
+        }
+        Cmd::Project(ProjectCmd::List) if inside => inner::project(ProjectInnerCmd::List)?,
         Cmd::Project(ProjectCmd::AddVersion { project, spec }) => {
             if !inside {
                 host_init_socket(&state, &cli.lab);

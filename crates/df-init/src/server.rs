@@ -273,7 +273,43 @@ pub fn handle(sup: &Arc<Supervisor>, caller: &str, req: InitRequest) -> InitRepl
             }
             Ok(r.data)
         }
-        InitRequest::ProjectRequest { link } => {
+        InitRequest::ProjectRemove { project } => {
+            let allowed = caller == "host"
+                || sup
+                    .record(caller)
+                    .is_some_and(|r| r.role == Role::Orchestrator);
+            if !allowed {
+                return Err(format!(
+                    "{caller} cannot remove a project; only the Orchestrator can"
+                ));
+            }
+            if !df_core::paths::valid_name(&project) {
+                return Err(format!("invalid project name \"{project}\""));
+            }
+            // Its team stops first: nothing keeps working in files about to be deleted.
+            let stopped = sup.stop_project(&project, caller);
+            let r = hub_call(
+                sup,
+                HubRequest::ProjectRemove {
+                    actor: caller.into(),
+                    project,
+                },
+            );
+            if !r.ok {
+                return Err(r.error.unwrap_or_default());
+            }
+            let mut data = r.data;
+            data["stopped"] = json!(stopped);
+            Ok(data)
+        }
+        InitRequest::ProjectList => {
+            let r = hub_call(sup, HubRequest::ProjectList);
+            if !r.ok {
+                return Err(r.error.unwrap_or_default());
+            }
+            Ok(r.data)
+        }
+        InitRequest::ProjectRequest { link, name, spec } => {
             let allowed = caller == "host"
                 || sup
                     .record(caller)
@@ -283,7 +319,7 @@ pub fn handle(sup: &Arc<Supervisor>, caller: &str, req: InitRequest) -> InitRepl
                     "{caller} cannot request a project; only the Orchestrator can"
                 ));
             }
-            let r = hub_call(sup, HubRequest::ProjectRequest { link });
+            let r = hub_call(sup, HubRequest::ProjectRequest { link, name, spec });
             if !r.ok {
                 return Err(r.error.unwrap_or_default());
             }
