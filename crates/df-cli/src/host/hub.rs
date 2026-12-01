@@ -11,7 +11,7 @@ use df_core::audit::AuditLog;
 use df_core::fsutil::OwnerLog;
 use df_core::model::Board;
 use df_core::paths::{LabPaths, StatePaths};
-use df_core::roles::RolesConfig;
+use df_core::roles::{RolesConfig, SlotKind};
 use df_core::settings::LabSettings;
 use df_core::status::{LabState, LabStatus};
 use df_hub::broker::{Broker, HostRunner, Runner};
@@ -30,6 +30,10 @@ pub struct Hub {
     pub heartbeat: Mutex<Option<DateTime<Utc>>>,
     pub broker_runner: Box<dyn Runner + Send + Sync>,
     lock: Mutex<()>,
+    /// Held across every read-modify-write of control.json (load, change, save): the slot
+    /// polls and cancels, the kill switch, the monitor's pause expiry and the disk guard
+    /// all rewrite the same file from different threads.
+    control_lock: Mutex<()>,
 }
 
 impl Hub {
@@ -52,11 +56,26 @@ impl Hub {
                 Box::new(HostRunner)
             },
             lock: Mutex::new(()),
+            control_lock: Mutex::new(()),
         })
     }
 
     pub fn settings(&self) -> LabSettings {
         LabSettings::load(&self.state.lab_toml()).unwrap_or_default()
+    }
+
+    /// Every read-modify-write of control.json goes through here, with the lock held
+    /// across the load, the change and the save. The slot queue and its cancels arrive on
+    /// one hub connection each, the kill switch on another, and the monitor thread expires
+    /// pauses and sets or lifts the low-disk pause; without one lock a writer's stale copy
+    /// can erase another's change (a kill switch that reverts to off, a queue entry or a
+    /// cancel that vanishes).
+    pub fn with_control<R>(&self, f: impl FnOnce(&mut Control) -> R) -> R {
+        let _g = self.control_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut control = Control::load(&self.lab.dir);
+        let r = f(&mut control);
+        let _ = control.save(&self.lab.dir);
+        r
     }
 
     pub fn roles(&self) -> RolesConfig {
@@ -139,14 +158,36 @@ impl Hub {
                 agent,
                 harness,
                 running,
-                worker: _,
+                worker,
+                role,
             } => {
-                let settings = self.settings();
-                let mut control = Control::load(&self.lab.dir);
-                control.expire(now);
-                let answer = control.slot(&harness, running, settings.limits.max_agents, now);
-                self.audit("df-init", "slot", json!({"agent": agent, "harness": harness, "running": running, "answer": answer}));
+                // A payload without a role (an older `df-init`) still parses: a worker is
+                // queued like any other; a live asker is treated as the orchestrator and
+                // never queued.
+                let kind = match role {
+                    Some(r) => SlotKind::of(r),
+                    None if worker => SlotKind::Worker,
+                    None => SlotKind::Orchestrator,
+                };
+                let answer = self.with_control(|c| {
+                    c.expire(now);
+                    c.slot(&agent, &harness, kind, running, now)
+                });
+                self.audit(
+                    "df-init",
+                    "slot",
+                    json!({"agent": agent, "harness": harness, "running": running, "answer": answer}),
+                );
                 HubReply::ok(serde_json::to_value(&answer).unwrap())
+            }
+            HubRequest::SlotCancel { agent } => {
+                let removed = self.with_control(|c| c.cancel(&agent));
+                self.audit(
+                    "df-init",
+                    "slot_cancel",
+                    json!({"agent": agent, "removed": removed}),
+                );
+                HubReply::ok(json!({"agent": agent, "removed": removed}))
             }
             HubRequest::Usage { record } => {
                 let _ = UsageMeter::new(self.lab.usage()).record(&record);
@@ -391,9 +432,7 @@ impl Hub {
                 HubReply::ok(json!("stopping"))
             }
             HubRequest::KillSwitch { on } => {
-                let mut control = Control::load(&self.lab.dir);
-                control.killed = on;
-                let _ = control.save(&self.lab.dir);
+                self.with_control(|c| c.killed = on);
                 self.audit("user", "kill_switch", json!({"on": on}));
                 if on {
                     self.stop.store(true, Ordering::SeqCst);
@@ -492,6 +531,68 @@ impl Hub {
                 let mut c = conn;
                 let _ = writeln!(c, "{}", serde_json::to_string(&reply).unwrap_or_default());
             });
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Every control.json writer runs on its own thread — the slot polls and cancels on
+    /// one hub connection each, the monitor's pause expiry and disk guard beside them. A
+    /// kill switch set among them must never be lost to a stale copy saved by another
+    /// writer: the whole read-modify-write is serialized on one lock.
+    #[test]
+    fn a_kill_switch_set_among_slot_polls_and_disk_checks_is_never_lost() {
+        let root = tempfile::tempdir().unwrap();
+        let state = StatePaths::new(root.path().join("state"));
+        std::fs::create_dir_all(&state.root).unwrap();
+        let lab = state.lab("t-control-race");
+        std::fs::create_dir_all(&lab.dir).unwrap();
+        let hub = Hub::new(state, lab);
+        for _ in 0..16 {
+            // A fresh file each round, so an earlier round's switch cannot mask a lost one.
+            Control::default().save(&hub.lab.dir).unwrap();
+            let stop = Arc::new(AtomicBool::new(false));
+            let mut handles = Vec::new();
+            // The writers throttle themselves a little: unthrottled, they would starve the
+            // kill switch's own request of the hub lock.
+            for _ in 0..2 {
+                let (hub, stop) = (hub.clone(), stop.clone());
+                handles.push(std::thread::spawn(move || {
+                    while !stop.load(Ordering::Relaxed) {
+                        hub.handle(HubRequest::Slot {
+                            agent: "w1".into(),
+                            harness: "claude-code".into(),
+                            running: 1,
+                            worker: true,
+                            role: Some(df_core::roles::Role::Coder),
+                        });
+                        std::thread::sleep(std::time::Duration::from_millis(2));
+                    }
+                }));
+            }
+            for _ in 0..6 {
+                let (hub, stop) = (hub.clone(), stop.clone());
+                handles.push(std::thread::spawn(move || {
+                    while !stop.load(Ordering::Relaxed) {
+                        crate::host::daemon::disk_guard(&hub.state, &hub.lab, &hub);
+                        std::thread::sleep(std::time::Duration::from_millis(1));
+                    }
+                }));
+            }
+            std::thread::sleep(std::time::Duration::from_millis(30));
+            hub.handle(HubRequest::KillSwitch { on: true });
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            stop.store(true, Ordering::SeqCst);
+            for h in handles {
+                let _ = h.join();
+            }
+            assert!(
+                Control::load(&hub.lab.dir).killed,
+                "the kill switch was lost to a concurrent control.json writer"
+            );
         }
     }
 }

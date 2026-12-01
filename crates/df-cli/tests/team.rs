@@ -196,19 +196,63 @@ fn memory_scopes_hold_for_host_callers_acting_as_agents() {
 
 #[test]
 fn team_start_limits_are_held_by_the_host() {
-    let lab = Lab::with("team_limits", |s| {
-        let t = std::fs::read_to_string(s.lab_toml()).unwrap();
-        std::fs::write(s.lab_toml(), t.replace("max_agents = 6", "max_agents = 2")).unwrap();
-    });
+    // `limits.max_agents` is deprecated and ignored (the lab.toml from `Lab::with` still
+    // carries it, proving old files load): the slot is one worker and one coordinator now.
+    let lab = Lab::with("team_limits", |_| {});
     lab.start();
     coordinator(&lab, "toy");
-    // Slot limit: the Orchestrator and the Coordinator fill both slots.
-    let (_, err, code) = lab.inside(
+    // One worker at a time: the first coder gets the slot even with the Orchestrator and the
+    // Coordinator running (there is no total cap any more); the second is queued behind it.
+    let (out, err, code) = lab.inside(
         "coordinator-toy",
-        "dark-factory team start --role coder --brief x",
+        "dark-factory team start --role coder --name coder-1 --brief 'FAKE:sleep 30 job'",
     );
-    assert_ne!(code, Some(0));
-    assert!(err.contains("slot limit reached (2 of 2 running)"), "{err}");
+    assert_eq!(code, Some(0), "{err}");
+    assert_eq!(out.trim(), "coder-1");
+    lab.wait_agent("coder-1", |s| s.is_alive(), 20);
+    // A queued start is accepted, not refused: the agent waits for the slot with its place
+    // in the status, and it never runs while the first worker holds the slot.
+    let (out, err, code) = lab.inside(
+        "coordinator-toy",
+        "dark-factory team start --role coder --name coder-2 --brief x",
+    );
+    assert_eq!(code, Some(0), "{err}");
+    assert_eq!(out.trim(), "coder-2");
+    lab.wait_for("coder-2 queued behind coder-1", 20, || {
+        lab.status()
+            .agent("coder-2")
+            .is_some_and(|a| a.state == AgentState::Starting && a.queued_position == Some(1))
+    });
+    // One coordinator at a time: a second Coordinator is queued behind the running one.
+    let o = lab.cmd(&[
+        "team",
+        "start",
+        "--role",
+        "coordinator",
+        "--project",
+        "other",
+        "--brief",
+        "Lead other.",
+    ]);
+    let started = String::from_utf8_lossy(&o.stdout).to_string();
+    assert!(
+        o.status.success() && started.trim() == "coordinator-other",
+        "the second coordinator was not queued: {started}{}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+    lab.wait_for(
+        "coordinator-other queued behind coordinator-toy",
+        20,
+        || {
+            lab.status()
+                .agent("coordinator-other")
+                .is_some_and(|a| a.state == AgentState::Starting && a.queued_position == Some(1))
+        },
+    );
+    // Stopping a queued agent abandons its wait, and the slot stays with whoever runs.
+    lab.ok(&["team", "stop", "coder-2"]);
+    lab.ok(&["team", "stop", "coordinator-other"]);
+    lab.ok(&["team", "stop", "coder-1"]);
     lab.ok(&["team", "stop", "coordinator-toy"]);
     // Paused by the user.
     let mut c = df_hub::control::Control::load(&lab.paths.dir);
@@ -384,11 +428,10 @@ fn outward_actions_use_the_broker() {
 }
 
 #[test]
-fn escalation_reaches_the_user_and_other_teams_keep_working() {
+fn escalation_reaches_the_user_and_the_team_keeps_working() {
     let lab = Lab::new("escalation");
     lab.start();
     coordinator(&lab, "alpha");
-    coordinator(&lab, "beta");
     let (_, err, code) = lab.inside("orchestrator", "dark-factory mail send --to user --question 'The alpha spec contradicts itself on storage: SQLite or Postgres?'");
     assert_eq!(code, Some(0), "{err}");
     let mail = df_hub::mail::Mail::new(&lab.paths.dir);
@@ -400,16 +443,16 @@ fn escalation_reaches_the_user_and_other_teams_keep_working() {
     assert!(q.body.contains("SQLite or Postgres"));
     let notes = std::fs::read_to_string(lab.paths.dir.join("notifications.jsonl")).unwrap();
     assert!(notes.contains("The Orchestrator has a question"), "{notes}");
-    // While the question waits, another team keeps working.
+    // While the question waits, the team keeps working.
     let (_, err, code) = lab.inside(
         "orchestrator",
-        "dark-factory team send coordinator-beta keep going with the parser",
+        "dark-factory team send coordinator-alpha keep going with the parser",
     );
     assert_eq!(code, Some(0), "{err}");
-    lab.wait_for("beta's turn", 20, || {
+    lab.wait_for("alpha's turn", 20, || {
         std::fs::read_to_string(
             lab.paths
-                .home("coordinator-beta")
+                .home("coordinator-alpha")
                 .join(".df/transcript.log"),
         )
         .unwrap_or_default()
@@ -443,7 +486,6 @@ fn delivering_a_project_stops_its_coordinator() {
     board.save(&lab.paths.board()).unwrap();
     lab.start();
     coordinator(&lab, "toy");
-    coordinator(&lab, "other");
     let state = |p: &str| {
         df_core::model::Board::load(&lab.paths.board())
             .unwrap()
@@ -453,20 +495,22 @@ fn delivering_a_project_stops_its_coordinator() {
     };
     // Only the project's own Coordinator (or the Orchestrator) may change its state.
     let (_, err, code) = lab.inside(
-        "coordinator-other",
-        "dark-factory project state toy delivered",
+        "coordinator-toy",
+        "dark-factory project state other delivered",
     );
     assert_ne!(code, Some(0));
     assert!(err.contains("cannot change the state"), "{err}");
-    assert_eq!(state("toy"), df_core::model::ProjectState::InProgress);
+    assert_eq!(state("other"), df_core::model::ProjectState::InProgress);
     let (_, err, code) = lab.inside(
         "coordinator-toy",
         "dark-factory project state toy delivered",
     );
     assert_eq!(code, Some(0), "{err}");
     assert_eq!(state("toy"), df_core::model::ProjectState::Delivered);
-    // The finished project's Coordinator ends; the other team keeps running.
+    // The finished project's Coordinator ends, and with the coordinator slot free again the
+    // other team's Coordinator starts (one coordinator runs at a time now).
     lab.wait_agent("coordinator-toy", |s| s == AgentState::Done, 20);
+    coordinator(&lab, "other");
     assert_eq!(lab.agent_state("coordinator-other"), Some(AgentState::Idle));
     assert!(audit_actions(&lab).iter().any(|a| a == "project_state"));
 }
@@ -495,23 +539,24 @@ fn the_orchestrator_removes_a_project_and_its_team() {
     std::fs::write(clone.join("README"), "toy").unwrap();
     lab.start();
     coordinator(&lab, "toy");
-    coordinator(&lab, "other");
     // Every agent can read the board from inside the lab.
-    let (out, err, code) = lab.inside("coordinator-other", "dark-factory project list");
+    let (out, err, code) = lab.inside("coordinator-toy", "dark-factory project list");
     assert_eq!(code, Some(0), "{err}");
     assert!(out.contains("toy") && out.contains("acme/other"), "{out}");
     // Only the Orchestrator removes a project.
-    let (_, err, code) = lab.inside("coordinator-other", "dark-factory project remove toy");
+    let (_, err, code) = lab.inside("coordinator-toy", "dark-factory project remove other");
     assert_ne!(code, Some(0));
     assert!(err.contains("only the Orchestrator"), "{err}");
     let (out, err, code) = lab.inside("orchestrator", "dark-factory project remove toy");
     assert_eq!(code, Some(0), "{err}");
     assert!(out.contains("coordinator-toy"), "{out}");
-    // Its team is stopped, its files are gone, the other team keeps running.
+    // Its team is stopped, its files are gone, and with the coordinator slot free again the
+    // other team's Coordinator starts and keeps running (one at a time now).
     assert_eq!(
         lab.agent_state("coordinator-toy"),
         Some(AgentState::Stopped)
     );
+    coordinator(&lab, "other");
     assert_eq!(lab.agent_state("coordinator-other"), Some(AgentState::Idle));
     let board = df_core::model::Board::load(&lab.paths.board()).unwrap();
     assert!(board.get("toy").is_none() && board.get("other").is_some());

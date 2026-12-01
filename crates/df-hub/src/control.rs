@@ -1,9 +1,12 @@
-//! Lab control on the host: pause (low disk, user), the kill switch and the agent slot limit.
+//! Lab control on the host: pause (low disk, user), the kill switch and the agent slot.
 //! `df-init` asks here before starting any agent. The lab does not pause for plan usage limits.
+//! The slot runs one worker and one coordinator at a time; extra askers wait in a FIFO queue
+//! per kind (the orchestrator never waits). `limits.max_agents` no longer governs this.
 
 use std::path::{Path, PathBuf};
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Duration, Utc};
+use df_core::roles::SlotKind;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -34,13 +37,36 @@ pub struct Control {
     pub pauses: Vec<Pause>,
     #[serde(default)]
     pub killed: bool,
+    /// Workers waiting for the single worker slot, FIFO by agent name.
+    #[serde(default)]
+    pub worker_queue: Vec<Waiting>,
+    /// Coordinators waiting for the single coordinator slot, FIFO by agent name.
+    #[serde(default)]
+    pub coordinator_queue: Vec<Waiting>,
 }
+
+/// An agent waiting for a slot. Every re-ask refreshes `last_seen` and keeps its place; an
+/// entry not refreshed for [`QUEUE_STALE_SECS`] is dropped, so a dead asker never blocks the line.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Waiting {
+    pub name: String,
+    pub last_seen: DateTime<Utc>,
+}
+
+/// How long a queued asker that stops asking stays in the queue.
+const QUEUE_STALE_SECS: i64 = 60;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "answer", rename_all = "snake_case")]
 pub enum SlotAnswer {
     Granted,
-    Refused { reason: String },
+    /// The agent waits in the FIFO queue of its kind; `position` is 1-based and never 0.
+    Queued {
+        position: u32,
+    },
+    Refused {
+        reason: String,
+    },
 }
 
 impl Control {
@@ -92,14 +118,20 @@ impl Control {
     }
 
     /// The slot check `df-init` makes before starting an agent.
-    /// A pause tied to a harness only blocks agents on that harness.
+    /// A pause tied to a harness only blocks agents on that harness. The kill switch and
+    /// pauses refuse outright: such an ask never enters the queue. One worker and one
+    /// coordinator run at a time (`running` counts the asker's kind); further askers join
+    /// the FIFO queue of their kind, keep their place on every re-ask, and the front asker
+    /// is granted once nothing of its kind runs. The orchestrator is never queued.
     pub fn slot(
-        &self,
+        &mut self,
+        agent: &str,
         harness: &str,
+        kind: SlotKind,
         running: u32,
-        max_agents: u32,
         now: DateTime<Utc>,
     ) -> SlotAnswer {
+        self.drop_stale(now);
         if self.killed {
             return SlotAnswer::Refused {
                 reason: "the kill switch is on; no agent may start until the user turns it off"
@@ -120,13 +152,41 @@ impl Control {
                 };
             }
         }
-        if running >= max_agents {
-            return SlotAnswer::Refused {
-                reason: format!(
-                    "agent slot limit reached ({running} of {max_agents} running); wait for an agent to finish"
-                ),
-            };
+        let queue = match kind {
+            SlotKind::Worker => &mut self.worker_queue,
+            SlotKind::Coordinator => &mut self.coordinator_queue,
+            // The orchestrator is never queued: it answers to the user, not to a slot.
+            SlotKind::Orchestrator => return SlotAnswer::Granted,
+        };
+        let at_front = queue.first().is_none_or(|w| w.name == agent);
+        if running == 0 && at_front {
+            queue.retain(|w| w.name != agent);
+            return SlotAnswer::Granted;
         }
-        SlotAnswer::Granted
+        // Join the queue, or refresh the place an earlier ask already holds.
+        match queue.iter_mut().find(|w| w.name == agent) {
+            Some(w) => w.last_seen = now,
+            None => queue.push(Waiting {
+                name: agent.into(),
+                last_seen: now,
+            }),
+        }
+        let position = queue.iter().position(|w| w.name == agent).unwrap_or(0) as u32 + 1;
+        SlotAnswer::Queued { position }
+    }
+
+    /// Removes an agent from both queues (it gave up or was stopped); true when it was queued.
+    pub fn cancel(&mut self, agent: &str) -> bool {
+        let before = self.worker_queue.len() + self.coordinator_queue.len();
+        self.worker_queue.retain(|w| w.name != agent);
+        self.coordinator_queue.retain(|w| w.name != agent);
+        before != self.worker_queue.len() + self.coordinator_queue.len()
+    }
+
+    /// Drops queued askers that stopped asking, so a dead entry never blocks the line.
+    fn drop_stale(&mut self, now: DateTime<Utc>) {
+        let fresh = now - Duration::seconds(QUEUE_STALE_SECS);
+        self.worker_queue.retain(|w| w.last_seen >= fresh);
+        self.coordinator_queue.retain(|w| w.last_seen >= fresh);
     }
 }

@@ -63,6 +63,9 @@ pub struct AgentStatus {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pid: Option<i32>,
     pub state: AgentState,
+    /// The agent waits in the hub's slot queue: its 1-based place (gone once it starts).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queued_position: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -180,6 +183,7 @@ mod tests {
             effort: None,
             pid: None,
             state: AgentState::Idle,
+            queued_position: None,
             session_id: None,
             turn_started: None,
             last_event: None,

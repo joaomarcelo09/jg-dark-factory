@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use chrono::Utc;
 use df_core::paths::{LabPaths, StatePaths};
 use df_core::status::LabState;
-use df_hub::control::{Control, PauseKind};
+use df_hub::control::PauseKind;
 use df_sandbox::config::{Bind, CgroupLimits};
 use df_sandbox::egress::{self, EgressPolicy};
 use df_sandbox::{Container, ContainerConfig};
@@ -368,10 +368,9 @@ fn spawn_monitors(
             // bind-mounted file shows the update at once).
             write_resolver(&lab, &fresh);
             // Pause expiry shows in status at once.
-            let mut control = Control::load(&lab.dir);
-            if control.expire(Utc::now()) {
-                let _ = control.save(&lab.dir);
-            }
+            hub.with_control(|c| {
+                c.expire(Utc::now());
+            });
             hub.with_status(|_| {});
             if last_disk.elapsed() > Duration::from_secs(60) {
                 last_disk = Instant::now();
@@ -418,23 +417,25 @@ fn resolve_host(host: &str) -> Vec<std::net::IpAddr> {
 }
 
 /// Pauses the lab below the free-space minimum on the state disk; lifts the pause when it recovers.
-pub fn disk_guard(state: &StatePaths, lab: &LabPaths, hub: &Hub) -> Option<String> {
+pub fn disk_guard(state: &StatePaths, _lab: &LabPaths, hub: &Hub) -> Option<String> {
     let min = hub.settings().limits.min_free_gib * 1024 * 1024 * 1024;
     let free = df_core::fsutil::free_bytes(&state.root).unwrap_or(u64::MAX);
-    let mut control = Control::load(&lab.dir);
     let reason = (free < min).then(|| format!("only {:.1} GiB free on the state disk (minimum {} GiB); free some space and the lab resumes by itself", free as f64 / 1073741824.0, min / 1073741824));
-    let had = control.pauses.iter().any(|p| p.kind == PauseKind::LowDisk);
-    match &reason {
-        Some(r) => {
-            control.set_pause(PauseKind::LowDisk, r, None);
-            if !had {
-                let _ = hub.log().append(&format!("disk guard: {r}"));
-                hub.audit("host", "disk_pause", json!({"free_bytes": free}));
-            }
+    let paused = reason.is_some();
+    // The whole read-modify-write runs under the hub's control lock, so it cannot erase a
+    // slot queue entry or kill switch another thread wrote in the meantime.
+    let fresh = hub.with_control(|c| {
+        let had = c.pauses.iter().any(|p| p.kind == PauseKind::LowDisk);
+        match &reason {
+            Some(r) => c.set_pause(PauseKind::LowDisk, r, None),
+            None => c.lift(&PauseKind::LowDisk),
         }
-        None => control.lift(&PauseKind::LowDisk),
+        !had
+    });
+    if paused && fresh && let Some(r) = &reason {
+        let _ = hub.log().append(&format!("disk guard: {r}"));
+        hub.audit("host", "disk_pause", json!({"free_bytes": free}));
     }
-    let _ = control.save(&lab.dir);
     hub.with_status(|_| {});
     reason
 }

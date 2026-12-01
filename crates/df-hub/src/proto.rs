@@ -11,12 +11,19 @@ use crate::usage::{ReportedRate, UsageRecord};
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum HubRequest {
-    /// Slot check before an agent starts.
+    /// Slot check before an agent starts. `role` decides the slot kind (worker, coordinator,
+    /// orchestrator); payloads from before it existed still parse, with `role` unset.
     Slot {
         agent: String,
         harness: String,
         running: u32,
         worker: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        role: Option<df_core::roles::Role>,
+    },
+    /// Removes an agent from the slot queues (it gave up waiting).
+    SlotCancel {
+        agent: String,
     },
     Usage {
         record: UsageRecord,

@@ -9,13 +9,14 @@ use std::collections::{BTreeMap, VecDeque};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{ChildStdin, Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use chrono::Utc;
 use df_core::fsutil::OwnerLog;
-use df_core::roles::{HarnessId, Role, RolesConfig};
+use df_core::roles::{HarnessId, Role, RolesConfig, SlotKind};
 use df_core::settings::LabSettings;
 use df_core::status::AgentState;
 use df_harness::{
@@ -88,6 +89,29 @@ enum Internal {
     HandoverSeed,
 }
 
+/// One slot ask's outcome: granted, a place in the hub's FIFO queue, or a refusal.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum SlotOutcome {
+    Granted,
+    Queued { position: u32 },
+    Refused(String),
+}
+
+/// A start waiting for a hub slot: a live session, or a worker's one-shot job.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PendingStart {
+    Live,
+    Worker,
+}
+
+/// How long a queued start sleeps between slot re-asks: well under the hub's ~60 s stale drop,
+/// so a waiting ask keeps its place. Tests shrink it.
+static SLOT_POLL_MS: AtomicU64 = AtomicU64::new(5_000);
+
+fn slot_poll() -> Duration {
+    Duration::from_millis(SLOT_POLL_MS.load(Ordering::Relaxed))
+}
+
 struct Runtime {
     generation: u64,
     pid: i32,
@@ -119,6 +143,10 @@ struct State {
     followups: BTreeMap<String, Vec<(String, String)>>,
     /// Workers stopped on request, until their run ends: name -> who stopped them.
     stopped_by: BTreeMap<String, String>,
+    /// Starts waiting for a hub slot: name -> the wait thread that owns the wait.
+    waiting: BTreeMap<String, u64>,
+    /// The id of the next wait thread.
+    wait_seq: u64,
 }
 
 pub struct Supervisor {
@@ -160,6 +188,8 @@ impl Supervisor {
                 backoff: BTreeMap::new(),
                 followups: BTreeMap::new(),
                 stopped_by: BTreeMap::new(),
+                waiting: BTreeMap::new(),
+                wait_seq: 0,
             }),
             paths,
             log,
@@ -281,11 +311,6 @@ impl Supervisor {
         }
     }
 
-    /// Agents whose process is running (a dead runtime waiting for a restart does not count).
-    fn running_count(st: &State) -> u32 {
-        st.run.values().filter(|r| r.pid > 0).count() as u32
-    }
-
     fn transcript(&self, agent: &str, line: &str) {
         let _ = OwnerLog::new(self.paths.agent_dir(agent).join("transcript.log")).append(line);
     }
@@ -343,6 +368,7 @@ impl Supervisor {
                     restarts: 0,
                     created: now_s(),
                     pid: None,
+                    queued_position: None,
                     turn_started: None,
                     last_event: None,
                     result: None,
@@ -350,6 +376,10 @@ impl Supervisor {
                 };
                 st.table.agents.insert("orchestrator".into(), rec);
                 st.dirty = true;
+            }
+            // No start wait survives a (re)start: the hub's queue entries go stale on their own.
+            for r in st.table.agents.values_mut() {
+                r.queued_position = None;
             }
             // Workers interrupted by the last Stop or crash are reported, not silently rerun.
             let interrupted: Vec<(String, String)> = st
@@ -538,6 +568,7 @@ impl Supervisor {
             restarts: 0,
             created: now_s(),
             pid: None,
+            queued_position: None,
             turn_started: None,
             last_event: None,
             result: None,
@@ -566,30 +597,210 @@ impl Supervisor {
         Ok(name)
     }
 
-    fn slot(&self, name: &str, harness: HarnessId, worker: bool) -> Result<(), String> {
-        let running = Self::running_count(&self.lock());
+    /// Running agents of the asker's slot kind (a dead runtime waiting for a restart does
+    /// not count): one worker and one coordinator run at a time.
+    fn running_of_kind(st: &State, role: Role) -> u32 {
+        let kind = SlotKind::of(role);
+        st.run
+            .iter()
+            .filter(|(_, r)| r.pid > 0)
+            .filter(|(name, _)| {
+                st.table
+                    .agents
+                    .get(*name)
+                    .is_some_and(|a| SlotKind::of(a.role) == kind)
+            })
+            .count() as u32
+    }
+
+    /// A queued ask is not a failure: the start waits (`defer_start`) until the hub grants it.
+    fn slot(&self, name: &str, harness: HarnessId, role: Role) -> SlotOutcome {
+        let running = Self::running_of_kind(&self.lock(), role);
         let reply = hub(
             &self.paths,
             &HubRequest::Slot {
                 agent: name.into(),
                 harness: harness.as_str().into(),
                 running,
-                worker,
+                worker: !role.is_leading(),
+                role: Some(role),
             },
         );
         if !reply.ok {
-            return Err(reply
-                .error
-                .unwrap_or_else(|| "the host refused the agent slot".into()));
+            return SlotOutcome::Refused(
+                reply
+                    .error
+                    .unwrap_or_else(|| "the host refused the agent slot".into()),
+            );
         }
         match reply.data.get("answer").and_then(|a| a.as_str()) {
-            Some("granted") => Ok(()),
-            _ => Err(reply
-                .data
-                .get("reason")
-                .and_then(|r| r.as_str())
-                .unwrap_or("the host refused the agent slot")
-                .to_string()),
+            Some("granted") => SlotOutcome::Granted,
+            Some("queued") => SlotOutcome::Queued {
+                position: reply
+                    .data
+                    .get("position")
+                    .and_then(|p| p.as_u64())
+                    .unwrap_or(0) as u32,
+            },
+            _ => SlotOutcome::Refused(
+                reply
+                    .data
+                    .get("reason")
+                    .and_then(|r| r.as_str())
+                    .unwrap_or("the host refused the agent slot")
+                    .to_string(),
+            ),
+        }
+    }
+
+    /// A start the hub queued: the agent keeps its place (visible as its `queued_position`)
+    /// while a wait thread re-asks about every poll until the slot is granted, the ask is
+    /// refused, or a stop or the lab shutdown cancels it. The start that queued it answers
+    /// `Ok`: the start is pending, not failed.
+    fn defer_start(self: &Arc<Self>, name: &str, position: u32, kind: PendingStart) {
+        let id = {
+            let mut st = self.lock();
+            st.wait_seq += 1;
+            let id = st.wait_seq;
+            if let Some(r) = st.table.agents.get_mut(name) {
+                r.queued_position = Some(position);
+            }
+            // A newer ask for the same agent replaces the wait: the old thread bows out.
+            st.waiting.insert(name.into(), id);
+            st.dirty = true;
+            id
+        };
+        let me = self.clone();
+        let name = name.to_string();
+        thread::spawn(move || me.wait_for_slot(&name, kind, id));
+    }
+
+    /// The wait behind a queued start. Never holds the state lock while sleeping or asking,
+    /// so the supervisor keeps serving every other request; and it re-asks well inside the
+    /// hub's stale drop, so a waiting ask keeps its place. Whoever removes the wait (a stop,
+    /// the shutdown, a newer ask for the same agent) sends the hub its `SlotCancel` — and so
+    /// does this thread when it finds the wait taken over, because its own ask was already
+    /// in flight and re-queued the agent after that cancel.
+    fn wait_for_slot(self: Arc<Self>, name: &str, kind: PendingStart, id: u64) {
+        loop {
+            thread::sleep(slot_poll());
+            let (harness, role) = {
+                let st = self.lock();
+                if st.stopping || st.waiting.get(name).is_none_or(|&w| w != id) {
+                    return;
+                }
+                match st.table.agents.get(name) {
+                    Some(r) => (r.harness, r.role),
+                    None => return,
+                }
+            };
+            match self.slot(name, harness, role) {
+                SlotOutcome::Granted => {
+                    if !self.claim_wait(name, id) {
+                        // No longer our wait: the ask was in flight while a stop, the
+                        // shutdown or a newer ask cancelled it, so it may have reached the
+                        // hub after that cancel. Ours undoes whatever it left in the queue.
+                        let _ = hub(&self.paths, &HubRequest::SlotCancel { agent: name.into() });
+                        return;
+                    }
+                    // The grant is ours: start without asking again. The grant already took
+                    // the agent out of the hub's queue; a second ask would queue it behind
+                    // the agents still waiting (and two waiters would queue each other
+                    // forever, so neither would ever start).
+                    let r = match kind {
+                        PendingStart::Live => self.start_live_with(name, true),
+                        PendingStart::Worker => self.start_worker_with(name, true),
+                    };
+                    if let Err(e) = r {
+                        self.start_gave_up(name, kind, e);
+                    }
+                    return;
+                }
+                SlotOutcome::Queued { position } => {
+                    let mut st = self.lock();
+                    if st.waiting.get(name).is_some_and(|&w| w == id) {
+                        if let Some(r) = st.table.agents.get_mut(name) {
+                            r.queued_position = Some(position);
+                            st.dirty = true;
+                        }
+                    } else {
+                        // Same race, other outcome: the in-flight ask put the agent back
+                        // into the hub's queue after whoever took the wait cancelled it.
+                        // Undo that from here; the record keeps the place they cleared.
+                        drop(st);
+                        let _ = hub(&self.paths, &HubRequest::SlotCancel { agent: name.into() });
+                        return;
+                    }
+                }
+                SlotOutcome::Refused(reason) => {
+                    if !self.claim_wait(name, id) {
+                        return;
+                    }
+                    self.start_gave_up(name, kind, reason);
+                    return;
+                }
+            }
+        }
+    }
+
+    /// Takes the wait back under the lock, so a concurrent stop, shutdown or newer ask wins
+    /// the race instead of a second start. Clears the queued place with it.
+    fn claim_wait(&self, name: &str, id: u64) -> bool {
+        let mut st = self.lock();
+        let mine = st.waiting.get(name).is_some_and(|&w| w == id);
+        if mine {
+            st.waiting.remove(name);
+            if let Some(r) = st.table.agents.get_mut(name) {
+                r.queued_position = None;
+            }
+            st.dirty = true;
+        }
+        mine
+    }
+
+    /// A pending start ends without the agent running: a worker's job failed for good (its
+    /// owner is told, since the start itself already answered `queued`), a live session goes
+    /// to backoff for the tick to retry. The hub's queue entry goes with the wait.
+    fn start_gave_up(self: &Arc<Self>, name: &str, kind: PendingStart, reason: String) {
+        let owner = {
+            let mut st = self.lock();
+            let owner = st.table.agents.get(name).map(|r| r.started_by.clone());
+            if let Some(r) = st.table.agents.get_mut(name)
+                && r.state.is_alive()
+            {
+                r.queued_position = None;
+                match kind {
+                    PendingStart::Worker => {
+                        r.state = AgentState::Failed;
+                        r.result = Some(reason.chars().take(4000).collect());
+                    }
+                    PendingStart::Live => {
+                        Self::set_state(&mut st, name, AgentState::Backoff);
+                        let d = Duration::from_secs(st.settings.sessions.backoff_initial_secs);
+                        st.backoff.insert(name.into(), (Instant::now() + d, d));
+                    }
+                }
+                st.dirty = true;
+            }
+            owner
+        };
+        let _ = hub(&self.paths, &HubRequest::SlotCancel { agent: name.into() });
+        self.note(&format!(
+            "{name} gave up waiting for the agent slot: {reason}"
+        ));
+        if kind == PendingStart::Worker
+            && let Some(by) = owner
+        {
+            let _ = hub(
+                &self.paths,
+                &HubRequest::MailSend {
+                    from: name.into(),
+                    to: by,
+                    body: format!("Worker {name} never started: {reason}"),
+                    kind: Kind::Result,
+                    reply_to: None,
+                },
+            );
         }
     }
 
@@ -655,6 +866,13 @@ impl Supervisor {
 
     /// Starts (or restarts) a live session, resuming its saved session when there is one.
     pub fn start_live(self: &Arc<Self>, name: &str) -> Result<(), String> {
+        self.start_live_with(name, false)
+    }
+
+    /// `granted`: the caller already holds the hub's slot grant — the wait thread of a
+    /// queued start, whose grant took the agent out of the hub's queue. The ask is skipped:
+    /// a second one would queue the agent behind the waiters still in line.
+    fn start_live_with(self: &Arc<Self>, name: &str, granted: bool) -> Result<(), String> {
         self.refresh_settings();
         let (rec, harness) = {
             let st = self.lock();
@@ -691,7 +909,16 @@ impl Supervisor {
                 rec.role, rec.harness
             ));
         }
-        self.slot(name, harness, false)?;
+        if !granted {
+            match self.slot(name, harness, rec.role) {
+                SlotOutcome::Granted => {}
+                SlotOutcome::Refused(reason) => return Err(reason),
+                SlotOutcome::Queued { position } => {
+                    self.defer_start(name, position, PendingStart::Live);
+                    return Ok(());
+                }
+            }
+        }
         let h = adapter(rec.harness);
         // A session with a finished turn is resumed. One that never finished a turn holds no
         // conversation: it starts again on a fresh id (its old id may already exist in the store).
@@ -814,6 +1041,11 @@ impl Supervisor {
 
     /// Starts a worker's one-shot job.
     fn start_worker(self: &Arc<Self>, name: &str) -> Result<(), String> {
+        self.start_worker_with(name, false)
+    }
+
+    /// `granted`: as `start_live_with` — the wait thread of a queued start holds the grant.
+    fn start_worker_with(self: &Arc<Self>, name: &str, granted: bool) -> Result<(), String> {
         let rec = self
             .lock()
             .table
@@ -823,7 +1055,16 @@ impl Supervisor {
             .ok_or("no such agent")?;
         // The model and effort are validated against the harness's list before launching.
         let rec = self.validate_model(name, rec);
-        self.slot(name, rec.harness, true)?;
+        if !granted {
+            match self.slot(name, rec.harness, rec.role) {
+                SlotOutcome::Granted => {}
+                SlotOutcome::Refused(reason) => return Err(reason),
+                SlotOutcome::Queued { position } => {
+                    self.defer_start(name, position, PendingStart::Worker);
+                    return Ok(());
+                }
+            }
+        }
         let h = adapter(rec.harness);
         let spec = {
             let st = self.lock();
@@ -2078,21 +2319,30 @@ impl Supervisor {
     }
 
     /// Stops an agent on `by`'s request; the stop is audited, and a worker's result names who
-    /// stopped it.
+    /// stopped it. A start still waiting for its slot is abandoned with it.
     pub fn team_stop(self: &Arc<Self>, name: &str, done: bool, by: &str) -> Result<(), String> {
-        let (running, role) = {
+        let (running, role, queued) = {
             let mut st = self.lock();
             let Some(rec) = st.table.agents.get(name) else {
                 return Err(format!("no agent {name}"));
             };
             let (role, worker) = (rec.role, !rec.is_live());
             let running = st.run.contains_key(name);
+            let queued = st.waiting.remove(name).is_some();
             if running && worker {
                 st.stopped_by.insert(name.into(), by.into());
             }
-            (running, role)
+            if queued && let Some(r) = st.table.agents.get_mut(name) {
+                r.queued_position = None;
+                st.dirty = true;
+            }
+            (running, role, queued)
         };
-        if running {
+        if queued {
+            // The wait thread bows out on its own; the hub's queue entry goes now.
+            let _ = hub(&self.paths, &HubRequest::SlotCancel { agent: name.into() });
+        }
+        if running || queued {
             let _ = hub(
                 &self.paths,
                 &HubRequest::Audit {
@@ -2283,14 +2533,24 @@ impl Supervisor {
     /// is stopped (closed stdin, SIGTERM, SIGKILL). Files are kept; live sessions that were running
     /// are marked to resume at the next start.
     pub fn shutdown(self: &Arc<Self>) {
-        let (turn_timeout, grace) = {
+        let (turn_timeout, grace, waiting) = {
             let mut st = self.lock();
             st.stopping = true;
+            // Every waiting start is cancelled with the stop; no queued place survives it.
+            let waiting: Vec<String> = st.waiting.keys().cloned().collect();
+            st.waiting.clear();
+            for r in st.table.agents.values_mut() {
+                r.queued_position = None;
+            }
             (
                 Duration::from_secs(st.settings.sessions.stop_turn_timeout_secs),
                 Duration::from_secs(st.settings.sessions.stop_grace_secs),
+                waiting,
             )
         };
+        for n in waiting {
+            let _ = hub(&self.paths, &HubRequest::SlotCancel { agent: n });
+        }
         self.note("lab stop: waiting for turns in progress to finish");
         let end = Instant::now() + turn_timeout;
         while Instant::now() < end
@@ -2495,5 +2755,521 @@ mod tests {
         ));
         assert!(!invalid_model_selection("Variant unavailable for glm-5.3"));
         assert!(!invalid_model_selection(""));
+    }
+
+    // ---------------------------------------------------------------- waiting for a slot
+
+    use std::os::unix::net::{UnixListener, UnixStream};
+
+    /// The slot tests set the one global poll interval; this keeps them from racing each
+    /// other's value (they run in parallel by default).
+    static SLOT_TESTS: Mutex<()> = Mutex::new(());
+
+    /// What the fake hub saw: every slot ask (in order) and every cancel.
+    #[derive(Default)]
+    struct HubLog {
+        /// Scripted slot answers, one per ask: `queued:1`, `granted`, `refused:<reason>`.
+        answers: std::collections::VecDeque<String>,
+        /// The answer once the script runs out (empty means `granted`).
+        default: String,
+        asks: Vec<String>,
+        cancels: Vec<String>,
+        /// Hold the next slot ask until that agent's cancel arrives: the test's stop then
+        /// lands while the ask is in flight.
+        gate_next: bool,
+    }
+
+    /// A hub socket that answers every request `ok`, except the scripted slot asks. The
+    /// listener is bound before the call returns, so the supervisor can connect at once.
+    fn fake_hub(dir: &Path) -> (Arc<Mutex<HubLog>>, PathBuf) {
+        let socket = dir.join("hub.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        let log = Arc::new(Mutex::new(HubLog::default()));
+        let shared = log.clone();
+        thread::spawn(move || {
+            for conn in listener.incoming().flatten() {
+                let log = shared.clone();
+                thread::spawn(move || answer_hub(conn, &log));
+            }
+        });
+        (log, socket)
+    }
+
+    fn answer_hub(conn: UnixStream, log: &Mutex<HubLog>) {
+        let mut reader = BufReader::new(&conn);
+        let mut line = String::new();
+        if reader.read_line(&mut line).is_err() {
+            return;
+        }
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(line.trim()) else {
+            return;
+        };
+        let op = v
+            .get("op")
+            .and_then(|o| o.as_str())
+            .unwrap_or_default()
+            .to_string();
+        let mut conn = conn;
+        let reply = match op.as_str() {
+            "slot" => {
+                let agent = v
+                    .get("agent")
+                    .and_then(|a| a.as_str())
+                    .unwrap_or_default()
+                    .to_string();
+                let (gated, answer) = {
+                    let mut l = log.lock().unwrap();
+                    l.asks.push(agent.clone());
+                    let gated = l.gate_next && !l.cancels.contains(&agent);
+                    if gated {
+                        l.gate_next = false;
+                    }
+                    match l.answers.pop_front() {
+                        Some(a) => (gated, a),
+                        None if !l.default.is_empty() => (gated, l.default.clone()),
+                        None => (gated, "granted".into()),
+                    }
+                };
+                if gated {
+                    // The ask stays in flight until the agent's cancel arrives (or the
+                    // wait gives up on its own, so a broken test cannot hang forever).
+                    let end = Instant::now() + Duration::from_secs(30);
+                    while Instant::now() < end && !log.lock().unwrap().cancels.contains(&agent) {
+                        thread::sleep(Duration::from_millis(2));
+                    }
+                }
+                let data = match answer.split_once(':') {
+                    Some(("queued", p)) => {
+                        json!({"answer": "queued", "position": p.parse::<u64>().unwrap_or(1)})
+                    }
+                    Some(("refused", reason)) => json!({"answer": "refused", "reason": reason}),
+                    _ => json!({"answer": "granted"}),
+                };
+                HubReply::ok(data)
+            }
+            "slot_cancel" => {
+                let agent = v
+                    .get("agent")
+                    .and_then(|a| a.as_str())
+                    .unwrap_or_default()
+                    .to_string();
+                log.lock().unwrap().cancels.push(agent);
+                HubReply::ok(json!({"removed": true}))
+            }
+            "settings" => HubReply::ok(json!({
+                "sessions": {"stop_grace_secs": 1, "backoff_initial_secs": 1}
+            })),
+            "models" => HubReply::ok(json!([])),
+            _ => HubReply::ok(serde_json::Value::Null),
+        };
+        let _ = writeln!(
+            conn,
+            "{}",
+            serde_json::to_string(&reply).unwrap_or_default()
+        );
+        let _ = conn.shutdown(std::net::Shutdown::Both);
+    }
+
+    /// What the queue hub saw: the agents it granted, in grant order.
+    #[derive(Default)]
+    struct QueueLog {
+        grants: Vec<String>,
+    }
+
+    /// A hub whose slot and slot-cancel are the real `Control` queue (one worker and one
+    /// coordinator at a time, FIFO per kind) backed by its own control.json — the host
+    /// hub's own logic, not a scripted answer.
+    fn queue_hub(dir: &Path) -> (Arc<Mutex<QueueLog>>, PathBuf) {
+        let socket = dir.join("queue.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        let control_dir = dir.join("control");
+        std::fs::create_dir_all(&control_dir).unwrap();
+        let log = Arc::new(Mutex::new(QueueLog::default()));
+        let shared = log.clone();
+        thread::spawn(move || {
+            for conn in listener.incoming().flatten() {
+                let (log, cdir) = (shared.clone(), control_dir.clone());
+                thread::spawn(move || answer_queue_hub(conn, &log, &cdir));
+            }
+        });
+        (log, socket)
+    }
+
+    fn answer_queue_hub(conn: UnixStream, log: &Mutex<QueueLog>, cdir: &Path) {
+        use df_hub::control::{Control, SlotAnswer};
+        let mut reader = BufReader::new(&conn);
+        let mut line = String::new();
+        if reader.read_line(&mut line).is_err() {
+            return;
+        }
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(line.trim()) else {
+            return;
+        };
+        let op = v
+            .get("op")
+            .and_then(|o| o.as_str())
+            .unwrap_or_default()
+            .to_string();
+        let mut conn = conn;
+        let reply = match op.as_str() {
+            "slot" => {
+                let agent = v
+                    .get("agent")
+                    .and_then(|a| a.as_str())
+                    .unwrap_or_default()
+                    .to_string();
+                let harness = v
+                    .get("harness")
+                    .and_then(|a| a.as_str())
+                    .unwrap_or_default()
+                    .to_string();
+                let running = v.get("running").and_then(|a| a.as_u64()).unwrap_or(0) as u32;
+                let worker = v.get("worker").and_then(|a| a.as_bool()).unwrap_or(false);
+                let kind = match v.get("role").and_then(|r| r.as_str()) {
+                    Some("orchestrator") => SlotKind::Orchestrator,
+                    Some("coordinator") => SlotKind::Coordinator,
+                    Some(_) => SlotKind::Worker,
+                    None if worker => SlotKind::Worker,
+                    None => SlotKind::Orchestrator,
+                };
+                // The control file is read, changed and saved under one lock, like the
+                // host hub, which answers one request at a time.
+                let answer = {
+                    let mut l = log.lock().unwrap();
+                    let now = Utc::now();
+                    let mut control = Control::load(cdir);
+                    let answer = control.slot(&agent, &harness, kind, running, now);
+                    if matches!(answer, SlotAnswer::Granted) {
+                        l.grants.push(agent.clone());
+                    }
+                    let _ = control.save(cdir);
+                    answer
+                };
+                HubReply::ok(serde_json::to_value(&answer).unwrap())
+            }
+            "slot_cancel" => {
+                let agent = v
+                    .get("agent")
+                    .and_then(|a| a.as_str())
+                    .unwrap_or_default()
+                    .to_string();
+                let removed = {
+                    let _g = log.lock().unwrap();
+                    let mut control = Control::load(cdir);
+                    let removed = control.cancel(&agent);
+                    let _ = control.save(cdir);
+                    removed
+                };
+                HubReply::ok(json!({"agent": agent, "removed": removed}))
+            }
+            "settings" => HubReply::ok(json!({
+                "sessions": {"stop_grace_secs": 1, "backoff_initial_secs": 1}
+            })),
+            "models" => HubReply::ok(json!([])),
+            _ => HubReply::ok(serde_json::Value::Null),
+        };
+        let _ = writeln!(
+            conn,
+            "{}",
+            serde_json::to_string(&reply).unwrap_or_default()
+        );
+        let _ = conn.shutdown(std::net::Shutdown::Both);
+    }
+
+    /// A supervisor wired to the fake hub, with a stub harness binary that holds a process
+    /// open: a start that is granted really launches one.
+    fn test_supervisor(dir: &Path, socket: &Path) -> Arc<Supervisor> {
+        use std::os::unix::fs::PermissionsExt as _;
+        let paths = InitPaths {
+            lab: dir.join("lab"),
+            hub_socket: socket.to_path_buf(),
+            harness_dir: dir.join("harness"),
+            login_dir: dir.join("login"),
+            profile_dir: dir.join("profile"),
+        };
+        for d in [
+            "lab/state",
+            "lab/run",
+            "harness/claude-code",
+            "login",
+            "profile",
+        ] {
+            let _ = std::fs::create_dir_all(dir.join(d));
+        }
+        let bin = paths.harness_binary(HarnessId::ClaudeCode);
+        std::fs::write(&bin, "#!/bin/sh\nexec /usr/bin/sleep 300\n").unwrap();
+        let _ = std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755));
+        Supervisor::new(paths)
+    }
+
+    fn start_req(role: Role, brief: &str) -> crate::proto::TeamStart {
+        crate::proto::TeamStart {
+            role: role.as_str().into(),
+            project: None,
+            worktree: None,
+            harness: None,
+            model: None,
+            effort: None,
+            brief: brief.into(),
+            name: None,
+        }
+    }
+
+    fn wait_until(secs: u64, mut f: impl FnMut() -> bool) {
+        let end = Instant::now() + Duration::from_secs(secs);
+        while !f() {
+            assert!(Instant::now() < end, "condition not reached in {secs}s");
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    #[test]
+    fn a_queued_start_waits_and_then_starts_the_agent() {
+        let _slot_tests = SLOT_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        SLOT_POLL_MS.store(20, Ordering::Relaxed);
+        let dir = tempfile::tempdir().unwrap();
+        let (log, socket) = fake_hub(dir.path());
+        // The first ask is queued behind another worker; the slot is free from the next ask on.
+        log.lock().unwrap().answers.push_back("queued:1".into());
+        let sup = test_supervisor(dir.path(), &socket);
+        let name = sup
+            .team_start("host", start_req(Role::Coder, "build the thing"))
+            .unwrap();
+        // Queued, not failed: the start was accepted and the agent holds a visible place.
+        {
+            let st = sup.lock();
+            let r = st.table.agents.get(&name).unwrap();
+            assert_eq!(r.state, AgentState::Starting);
+            assert_eq!(r.queued_position, Some(1));
+            assert!(!st.run.contains_key(&name));
+            assert!(st.waiting.contains_key(&name));
+        }
+        // The wait re-asks and, once granted, really starts the agent.
+        wait_until(10, || sup.lock().run.contains_key(&name));
+        let st = sup.lock();
+        assert_eq!(
+            st.table.agents.get(&name).unwrap().state,
+            AgentState::Working
+        );
+        assert_eq!(st.table.agents.get(&name).unwrap().queued_position, None);
+        drop(st);
+        assert!(
+            log.lock().unwrap().asks.len() >= 2,
+            "the wait never re-asked"
+        );
+        let _ = sup.team_stop(&name, false, "host");
+        assert_eq!(
+            sup.lock().table.agents.get(&name).unwrap().state,
+            AgentState::Stopped
+        );
+    }
+
+    #[test]
+    fn stopping_a_queued_agent_cancels_the_wait() {
+        let _slot_tests = SLOT_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        SLOT_POLL_MS.store(20, Ordering::Relaxed);
+        let dir = tempfile::tempdir().unwrap();
+        let (log, socket) = fake_hub(dir.path());
+        log.lock().unwrap().default = "queued:1".into(); // never granted on its own
+        let sup = test_supervisor(dir.path(), &socket);
+        let name = sup
+            .team_start("host", start_req(Role::Coder, "build the thing"))
+            .unwrap();
+        wait_until(10, || log.lock().unwrap().asks.len() >= 3); // the wait is polling
+        let _ = sup.team_stop(&name, false, "host");
+        {
+            let st = sup.lock();
+            assert!(!st.waiting.contains_key(&name));
+            let r = st.table.agents.get(&name).unwrap();
+            assert_eq!(r.state, AgentState::Stopped);
+            assert_eq!(r.queued_position, None);
+        }
+        assert!(log.lock().unwrap().cancels.contains(&name));
+        // Even a grant from here on cannot start it: the wait is abandoned.
+        log.lock().unwrap().default = "granted".into();
+        let asks = log.lock().unwrap().asks.len();
+        thread::sleep(Duration::from_millis(200));
+        assert_eq!(
+            log.lock().unwrap().asks.len(),
+            asks,
+            "the cancelled wait kept asking"
+        );
+        assert!(!sup.lock().run.contains_key(&name));
+    }
+
+    /// Two waiters in the real FIFO queue: the first granted starts at once (a second ask
+    /// would queue it behind the other waiter, and the two would queue each other forever,
+    /// so neither would start), and the second starts only after the first's place frees.
+    #[test]
+    fn two_queued_waiters_start_in_fifo_order() {
+        let _slot_tests = SLOT_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        // The wait threads' polls are spaced out, and the second's runs half a turn behind
+        // the first's, so its re-asks always carry the running count the first's start has
+        // already settled.
+        SLOT_POLL_MS.store(1000, Ordering::Relaxed);
+        let dir = tempfile::tempdir().unwrap();
+        let (log, socket) = queue_hub(dir.path());
+        let sup = test_supervisor(dir.path(), &socket);
+        // The worker slot is held, so both new workers must queue behind it.
+        let holder = sup
+            .team_start("host", start_req(Role::Coder, "holds the slot"))
+            .unwrap();
+        wait_until(15, || sup.lock().run.contains_key(&holder));
+        let first = sup
+            .team_start("host", start_req(Role::Coder, "queued first"))
+            .unwrap();
+        thread::sleep(Duration::from_millis(500));
+        let second = sup
+            .team_start("host", start_req(Role::Coder, "queued second"))
+            .unwrap();
+        wait_until(15, || {
+            let st = sup.lock();
+            st.table.agents.get(&first).unwrap().queued_position == Some(1)
+                && st.table.agents.get(&second).unwrap().queued_position == Some(2)
+        });
+        // Free the slot: the first waiter is granted and really starts.
+        let _ = sup.team_stop(&holder, false, "host");
+        wait_until(15, || sup.lock().run.contains_key(&first));
+        // The second still waits while the first runs: the granted start never asked again.
+        wait_until(15, || {
+            let st = sup.lock();
+            st.run.contains_key(&first)
+                && !st.run.contains_key(&second)
+                && st.table.agents.get(&second).unwrap().queued_position == Some(1)
+        });
+        let _ = sup.team_stop(&first, false, "host");
+        wait_until(15, || sup.lock().run.contains_key(&second));
+        // The queue granted them in FIFO order.
+        let grants = log.lock().unwrap().grants.clone();
+        let at = |n: &str| grants.iter().position(|g| g == n).expect("granted");
+        assert!(
+            at(&first) < at(&second),
+            "grants out of FIFO order: {grants:?}"
+        );
+        let _ = sup.team_stop(&second, false, "host");
+    }
+
+    /// A stop that lands while the wait's ask is in flight: the ask re-queues the agent
+    /// after the stop's cancel, so the wait thread must notice the wait is no longer its
+    /// own, cancel that stale entry and leave the stopped record's cleared place alone.
+    #[test]
+    fn a_stop_racing_an_in_flight_ask_is_not_requeued() {
+        let _slot_tests = SLOT_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        SLOT_POLL_MS.store(20, Ordering::Relaxed);
+        let dir = tempfile::tempdir().unwrap();
+        let (log, socket) = fake_hub(dir.path());
+        log.lock().unwrap().default = "queued:1".into(); // never granted on its own
+        let sup = test_supervisor(dir.path(), &socket);
+        let name = sup
+            .team_start("host", start_req(Role::Coder, "build the thing"))
+            .unwrap();
+        // Gate the wait thread's next re-ask (the initial ask is long done): it stays in
+        // flight until the stop's cancel arrives.
+        log.lock().unwrap().gate_next = true;
+        wait_until(10, || log.lock().unwrap().asks.len() >= 2); // the ask is in flight
+        let _ = sup.team_stop(&name, false, "host");
+        // The wait thread sends its own cancel once the in-flight ask comes back queued.
+        wait_until(10, || {
+            log.lock()
+                .unwrap()
+                .cancels
+                .iter()
+                .filter(|c| c.as_str() == name)
+                .count()
+                >= 2
+        });
+        {
+            let st = sup.lock();
+            assert!(!st.waiting.contains_key(&name));
+            let r = st.table.agents.get(&name).unwrap();
+            assert_eq!(r.state, AgentState::Stopped);
+            assert_eq!(
+                r.queued_position, None,
+                "the stale ask re-marked the stopped agent as queued"
+            );
+        }
+        // The wait is gone for good: no further asks once its own cancel has landed.
+        let asks = log.lock().unwrap().asks.len();
+        thread::sleep(Duration::from_millis(300));
+        assert_eq!(log.lock().unwrap().asks.len(), asks);
+    }
+
+    #[test]
+    fn a_refusal_while_queued_ends_the_wait_with_its_reason() {
+        let _slot_tests = SLOT_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        SLOT_POLL_MS.store(20, Ordering::Relaxed);
+        let dir = tempfile::tempdir().unwrap();
+        let (log, socket) = fake_hub(dir.path());
+        {
+            let mut l = log.lock().unwrap();
+            l.answers.push_back("queued:1".into());
+            l.default = "refused:the kill switch is on".into();
+        }
+        let sup = test_supervisor(dir.path(), &socket);
+        let name = sup
+            .team_start("host", start_req(Role::Coder, "build the thing"))
+            .unwrap();
+        wait_until(10, || {
+            sup.lock()
+                .table
+                .agents
+                .get(&name)
+                .is_some_and(|r| r.state == AgentState::Failed)
+        });
+        let st = sup.lock();
+        let r = st.table.agents.get(&name).unwrap();
+        assert_eq!(r.state, AgentState::Failed);
+        assert!(
+            r.result
+                .as_deref()
+                .unwrap_or_default()
+                .contains("kill switch"),
+            "refusal reason missing from {:?}",
+            r.result
+        );
+        assert_eq!(r.queued_position, None);
+        assert!(!st.waiting.contains_key(&name));
+        drop(st);
+        // The hub's queue entry goes with the wait.
+        wait_until(10, || log.lock().unwrap().cancels.contains(&name));
+    }
+
+    #[test]
+    fn the_supervisor_stays_responsive_while_a_start_waits() {
+        let _slot_tests = SLOT_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        SLOT_POLL_MS.store(20, Ordering::Relaxed);
+        let dir = tempfile::tempdir().unwrap();
+        let (log, socket) = fake_hub(dir.path());
+        log.lock().unwrap().default = "queued:1".into();
+        let sup = test_supervisor(dir.path(), &socket);
+        let first = sup
+            .team_start("host", start_req(Role::Coder, "first job"))
+            .unwrap();
+        wait_until(10, || log.lock().unwrap().asks.len() >= 2);
+        // Another start, status and logs are all served while the first one waits.
+        let second = sup
+            .team_start("host", start_req(Role::Coder, "second job"))
+            .unwrap();
+        let began = Instant::now();
+        for _ in 0..50 {
+            let agents = sup.status(None).unwrap();
+            let positions: Vec<_> = agents
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|a| a.get("queued_position").and_then(|p| p.as_u64()))
+                .collect();
+            assert_eq!(positions, vec![Some(1), Some(1)]);
+        }
+        assert!(
+            began.elapsed() < Duration::from_secs(2),
+            "status blocked for {}",
+            began.elapsed().as_millis()
+        );
+        let _ = sup.logs(&first, 10).unwrap();
+        let _ = sup.team_stop(&first, false, "host");
+        let _ = sup.team_stop(&second, false, "host");
+        let cancels = log.lock().unwrap().cancels.clone();
+        assert!(cancels.contains(&first) && cancels.contains(&second));
     }
 }

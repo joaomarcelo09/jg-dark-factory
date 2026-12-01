@@ -350,6 +350,13 @@ impl App {
         body.push(page).into()
     }
 
+    /// `  queued #N` while the agent waits for a slot in the Lab view; empty otherwise.
+    fn queued_suffix(a: &df_core::status::AgentStatus) -> String {
+        a.queued_position
+            .map(|position| format!("  queued #{position}"))
+            .unwrap_or_default()
+    }
+
     fn view_lab(&self) -> Element<'_, Message> {
         let mut c = column![text(format!("Lab {}", self.lab.paths.name)).size(22)]
             .spacing(10)
@@ -387,9 +394,10 @@ impl App {
                     .and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok())
                     .map(|t| format!(" since {}", t.with_timezone(&Local).format("%H:%M:%S")))
                     .unwrap_or_default();
+                let queued = Self::queued_suffix(a);
                 t = t.push(
                     text(format!(
-                        "{:<20} {:<12} {} {}  pid {}  {:?}{since}",
+                        "{:<20} {:<12} {} {}  pid {}  {:?}{queued}{since}",
                         a.name,
                         a.role,
                         a.harness,
@@ -836,4 +844,35 @@ pub fn run() -> iced::Result {
         .theme(App::theme)
         .window_size((1100.0, 780.0))
         .run()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_lab_row_appends_the_queue_place() {
+        let mut a = df_core::status::AgentStatus {
+            name: "coder-2".into(),
+            role: Role::Coder,
+            team: Some("toy".into()),
+            project: None,
+            harness: HarnessId::Agy,
+            model: "m".into(),
+            effort: None,
+            pid: None,
+            state: AgentState::Starting,
+            queued_position: Some(2),
+            session_id: None,
+            turn_started: None,
+            last_event: None,
+            restarts: 0,
+            started_by: None,
+            cwd: None,
+            warnings: vec![],
+        };
+        assert_eq!(App::queued_suffix(&a), "  queued #2");
+        a.queued_position = None;
+        assert_eq!(App::queued_suffix(&a), "");
+    }
 }
