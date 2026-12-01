@@ -419,4 +419,74 @@ mod tests {
         assert!(dirs.contains(&"host_to_lab".to_string()));
         assert!(dirs.contains(&"lab_to_host".to_string()));
     }
+
+    #[test]
+    fn login_sync_lab_to_host_skips_unparseable_host_file() {
+        let home = tempfile::tempdir().unwrap();
+        let stage = tempfile::tempdir().unwrap();
+        let homes = tempfile::tempdir().unwrap();
+        let host = home.path().join(CLAUDE_CRED);
+        let garbage = "{ not valid json, fake-garbage";
+        write(&host, garbage);
+        let agent = homes.path().join("coder/").join(CLAUDE_CRED);
+        write(&agent, &doc("fake-agent-later", 5000));
+        let mut sync = LoginSync::new();
+        let mut audits = Vec::new();
+        sync.tick_all(
+            &avail(),
+            home.path(),
+            stage.path(),
+            homes.path(),
+            &mut |v| audits.push(v),
+        );
+        assert_eq!(std::fs::read_to_string(&host).unwrap(), garbage);
+        assert!(
+            !audits.iter().any(|a| a["direction"] == "lab_to_host"),
+            "unexpected lab_to_host audit: {audits:?}"
+        );
+        // The agent's plain file is untouched too.
+        assert!(
+            std::fs::symlink_metadata(&agent)
+                .unwrap()
+                .file_type()
+                .is_file()
+        );
+    }
+
+    #[test]
+    fn login_sync_no_host_to_lab_after_own_host_write() {
+        let home = tempfile::tempdir().unwrap();
+        let stage = tempfile::tempdir().unwrap();
+        let homes = tempfile::tempdir().unwrap();
+        let host = home.path().join(CLAUDE_CRED);
+        write(&host, &doc("fake-host-old", 1000));
+        populate(&avail(), home.path(), stage.path()).unwrap();
+        write(
+            &homes.path().join("coder/").join(CLAUDE_CRED),
+            &doc("fake-agent-new", 2000),
+        );
+        let mut sync = LoginSync::new();
+        let mut audits = Vec::new();
+        sync.tick_all(
+            &avail(),
+            home.path(),
+            stage.path(),
+            homes.path(),
+            &mut |v| audits.push(v),
+        );
+        assert_eq!(audits.len(), 1);
+        assert_eq!(audits[0]["direction"], "lab_to_host");
+        sync.tick_all(
+            &avail(),
+            home.path(),
+            stage.path(),
+            homes.path(),
+            &mut |v| audits.push(v),
+        );
+        assert!(
+            !audits.iter().any(|a| a["direction"] == "host_to_lab"),
+            "spurious host_to_lab: {audits:?}"
+        );
+        assert_eq!(audits.len(), 1);
+    }
 }
