@@ -4,7 +4,8 @@ use chrono::{Duration, Utc};
 use df_core::paths::StatePaths;
 use df_desktop::app::{App, Message, Tab, clipboard_text};
 use df_desktop::chat::{self, Chat, Row, parse_count};
-use df_desktop::data::{Lab, NotifyPolicy, SettingsModel, last_error_detail};
+use df_desktop::data::{AgentLog, Lab, NotifyPolicy, SettingsModel, last_error_detail};
+use df_desktop::failure::LogState;
 use df_hub::mail::{Kind, Message as Mail};
 use iced::widget::{markdown, text_editor};
 
@@ -256,6 +257,11 @@ fn chat_scrolling_1000_messages_never_reparses() {
         state,
     };
     let (mut app, _) = App::with_lab(lab);
+    assert_eq!(
+        app.tab,
+        Tab::Lab,
+        "the app opens on Lab now that Chat is gone"
+    );
     let before = parse_count();
     app.chat.sync(&msgs);
     let parsed = parse_count() - before;
@@ -284,7 +290,7 @@ fn chat_scrolling_1000_messages_never_reparses() {
         .composer
         .perform(text_editor::Action::Edit(text_editor::Edit::Insert('x')));
     let _ = app.update(Message::Tab(Tab::Board));
-    let _ = app.update(Message::Tab(Tab::Chat));
+    let _ = app.update(Message::Tab(Tab::Lab));
     assert_eq!(app.chat.composer.text(), "x");
 }
 
@@ -425,6 +431,176 @@ fn supervisor_log_gives_the_full_reason_of_the_last_error() {
 }
 
 #[test]
+fn archive_collapse_state_survives_polling_and_a_restart() {
+    use df_core::settings::Appearance;
+
+    let dir = tempfile::tempdir().unwrap();
+    let state = StatePaths::new(dir.path());
+    let lab = Lab {
+        paths: state.lab("main"),
+        state: state.clone(),
+    };
+    let (mut app, _) = App::with_lab(lab.clone());
+    assert!(
+        !app.archive_expanded("main"),
+        "archives must start collapsed"
+    );
+
+    let _ = app.update(Message::ToggleArchive("main".into()));
+    assert!(app.archive_expanded("main"));
+    // Polling redraws the cards but must not reload the appearance.
+    let _ = app.update(Message::Tick);
+    assert!(
+        app.archive_expanded("main"),
+        "a polling update reset the archive state"
+    );
+
+    let saved = Appearance::load(&state.desktop_toml());
+    assert!(
+        saved.archive_expanded("main"),
+        "the choice was not written to desktop.toml"
+    );
+
+    // A new app on the same state starts with the saved choice.
+    let (mut restarted, _) = App::with_lab(lab);
+    assert!(restarted.archive_expanded("main"));
+    let _ = restarted.update(Message::ToggleArchive("main".into()));
+    assert!(!restarted.archive_expanded("main"));
+    assert!(!Appearance::load(&state.desktop_toml()).archive_expanded("main"));
+}
+
+#[test]
+fn the_lab_view_renders_every_team_section() {
+    use df_core::status::{AgentStatus, LabState, LabStatus};
+
+    fn agent(name: &str, role: &str, team: &str, state: &str) -> AgentStatus {
+        serde_json::from_value(serde_json::json!({
+            "name": name,
+            "role": role,
+            "team": team,
+            "harness": "claude-code",
+            "model": "sonnet",
+            "state": state,
+        }))
+        .unwrap()
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let state = StatePaths::new(dir.path());
+    let lab = Lab {
+        paths: state.lab("main"),
+        state,
+    };
+    let mut status = LabStatus {
+        lab: "main".into(),
+        state: LabState::Running,
+        ..LabStatus::default()
+    };
+    status.agents = vec![
+        agent("orchestrator", "orchestrator", "main", "working"),
+        agent("coordinator-main", "coordinator", "main", "failed"),
+        agent("coder-1", "coder", "main", "working"),
+        agent("reviewer-2", "reviewer", "main", "failed"),
+        agent("tester-3", "tester", "main", "hung"),
+        agent("coder-4", "coder", "main", "done"),
+        agent("coder-5", "coder", "main", "stopped"),
+        agent("wake-up-6", "wake-up", "solo", "done"),
+    ];
+    status.save(&lab.paths.status()).unwrap();
+
+    let (mut app, _) = App::with_lab(lab);
+    assert!(!app.archive_expanded("main"));
+    // Active, failed and archive sections all render; the leaders never make a card of their own.
+    let _ = app.view();
+    let _ = app.update(Message::ToggleArchive("main".into()));
+    let _ = app.update(Message::Tick);
+    let _ = app.view();
+    assert!(app.archive_expanded("main"));
+}
+
+#[test]
+fn the_failure_drawer_survives_polling_and_closes() {
+    use df_core::status::{AgentStatus, LabState, LabStatus};
+
+    fn agent(name: &str, state: &str) -> AgentStatus {
+        serde_json::from_value(serde_json::json!({
+            "name": name,
+            "role": "coder",
+            "team": "main",
+            "harness": "claude-code",
+            "model": "sonnet",
+            "state": state,
+        }))
+        .unwrap()
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let state = StatePaths::new(dir.path());
+    let lab = Lab {
+        paths: state.lab("main"),
+        state,
+    };
+    let mut status = LabStatus {
+        lab: "main".into(),
+        state: LabState::Running,
+        ..LabStatus::default()
+    };
+    status.agents = vec![agent("coder-1", "failed"), agent("coder-2", "hung")];
+    status.save(&lab.paths.status()).unwrap();
+
+    let (mut app, _) = App::with_lab(lab.clone());
+    assert!(app.failure_drawer().is_none(), "the drawer starts closed");
+
+    let _ = app.update(Message::OpenFailure("coder-1".into()));
+    let drawer = app
+        .failure_drawer()
+        .expect("clicking a failed row must open the drawer");
+    assert_eq!(drawer.agent, "coder-1");
+    assert_eq!(drawer.log, LogState::Loading);
+
+    // A late log for another worker never lands in this drawer.
+    let _ = app.update(Message::FailureLog("coder-2".into(), Ok(None)));
+    assert_eq!(app.failure_drawer().unwrap().log, LogState::Loading);
+    let log = AgentLog {
+        file: ".df/transcript.log".into(),
+        text: "boom".into(),
+    };
+    let _ = app.update(Message::FailureLog("coder-1".into(), Ok(Some(log.clone()))));
+    assert_eq!(
+        app.failure_drawer().unwrap().log,
+        LogState::Loaded(Some(log))
+    );
+
+    // Polling redraws while the worker exists, keyed by agent id.
+    let _ = app.update(Message::Tick);
+    assert_eq!(
+        app.failure_drawer().map(|d| d.agent.as_str()),
+        Some("coder-1"),
+        "a polling update closed the drawer"
+    );
+    let _ = app.view();
+
+    // Close, reopen, then let the worker disappear from status: the next poll closes it.
+    let _ = app.update(Message::CloseFailure);
+    assert!(app.failure_drawer().is_none());
+    let _ = app.update(Message::OpenFailure("coder-1".into()));
+    assert!(app.failure_drawer().is_some());
+    let mut status = LabStatus {
+        lab: "main".into(),
+        state: LabState::Running,
+        ..LabStatus::default()
+    };
+    status.agents = vec![agent("coder-2", "hung")];
+    status.save(&lab.paths.status()).unwrap();
+    let _ = app.update(Message::Tick);
+    assert!(
+        app.failure_drawer().is_none(),
+        "the drawer stayed open for a worker that left the lab"
+    );
+    let _ = app.view();
+}
+
+#[test]
 fn settings_are_applied_every_saved_field_has_a_reader() {
     use df_core::roles::{HarnessId, Role, RoleSetting, RolesConfig};
     use df_core::settings::{Appearance, ThemeChoice};
@@ -503,19 +679,6 @@ fn settings_are_applied_every_saved_field_has_a_reader() {
                         ..a.clone()
                     })
             }
-            "chat_width" => {
-                a.chat_width
-                    != Appearance {
-                        chat_width: 500.0,
-                        ..a.clone()
-                    }
-                    .chat_width
-                    && df_desktop::app::chat_width(&a)
-                        != df_desktop::app::chat_width(&Appearance {
-                            chat_width: 500.0,
-                            ..a.clone()
-                        })
-            }
             "fold_lines" => {
                 let m = chat::ChatMessage::from_mail(&mail("1", "o", &"x\n".repeat(30), 0));
                 m.is_folded(a.fold_lines)
@@ -537,6 +700,11 @@ fn settings_are_applied_every_saved_field_has_a_reader() {
                         ..a.clone()
                     }
                     .should_notify(Kind::Report)
+            }
+            "expanded_teams" => {
+                let mut expanded = a.clone();
+                expanded.set_archive_expanded("main", true);
+                a.archive_expanded("main") != expanded.archive_expanded("main")
             }
             other => panic!("appearance field {other} has no reader; wire it or remove it"),
         };

@@ -230,13 +230,18 @@ impl std::fmt::Display for ThemeChoice {
 #[serde(default, deny_unknown_fields)]
 pub struct Appearance {
     pub theme: ThemeChoice,
-    /// Maximum width of a chat message column, in logical pixels.
+    /// Retired: the old Chat tab capped its centered column at this width. The Lab conversation
+    /// uses its column width, so the value is ignored and no longer written; parsing is kept so
+    /// existing `desktop.toml` files still load.
+    #[serde(skip_serializing)]
     pub chat_width: f32,
     /// Messages taller than this many lines fold behind "Show more".
     pub fold_lines: usize,
     /// Rows the composer grows to before it scrolls.
     pub composer_max_lines: usize,
     pub notifications: bool,
+    /// Teams whose Historical Workers Archive the user expanded; every other team stays collapsed.
+    pub expanded_teams: Vec<String>,
 }
 
 impl Default for Appearance {
@@ -247,6 +252,7 @@ impl Default for Appearance {
             fold_lines: 40,
             composer_max_lines: 8,
             notifications: true,
+            expanded_teams: Vec::new(),
         }
     }
 }
@@ -256,6 +262,24 @@ impl Appearance {
     /// reports and summaries follow the `notifications` setting.
     pub fn should_notify_kind(&self, question: bool) -> bool {
         question || self.notifications
+    }
+
+    /// Whether a team's Historical Workers Archive is expanded; archives start collapsed.
+    pub fn archive_expanded(&self, team: &str) -> bool {
+        self.expanded_teams.iter().any(|t| t == team)
+    }
+
+    /// Expands or collapses a team's Historical Workers Archive, keeping the list sorted so
+    /// `desktop.toml` does not churn.
+    pub fn set_archive_expanded(&mut self, team: &str, expanded: bool) {
+        if expanded {
+            if !self.archive_expanded(team) {
+                self.expanded_teams.push(team.to_string());
+                self.expanded_teams.sort();
+            }
+        } else {
+            self.expanded_teams.retain(|t| t != team);
+        }
     }
 
     pub fn load(path: &Path) -> Self {
@@ -288,5 +312,34 @@ mod tests {
         let back: LabSettings = toml::from_str(&toml::to_string_pretty(&s).unwrap()).unwrap();
         assert_eq!(back, s);
         assert!(toml::from_str::<LabSettings>("[ci]\nbogus = 1\n").is_err());
+    }
+
+    #[test]
+    fn the_expanded_archive_teams_round_trip_through_desktop_toml() {
+        let mut a = Appearance::default();
+        assert!(!a.archive_expanded("main"), "archives start collapsed");
+        a.set_archive_expanded("main", true);
+        a.set_archive_expanded("toy", true);
+        a.set_archive_expanded("main", false);
+        assert!(!a.archive_expanded("main"));
+        assert!(a.archive_expanded("toy"));
+
+        let back: Appearance = toml::from_str(&toml::to_string_pretty(&a).unwrap()).unwrap();
+        assert_eq!(back, a);
+        assert!(a.expanded_teams.contains(&"toy".to_string()));
+        // A desktop.toml from before the field still loads, with every archive collapsed.
+        let old: Appearance = toml::from_str("theme = \"dark\"\n").unwrap();
+        assert!(!old.archive_expanded("toy"));
+    }
+
+    #[test]
+    fn the_retired_chat_width_still_parses_but_is_not_written_back() {
+        let old: Appearance = toml::from_str("chat_width = 500.0\n").unwrap();
+        assert_eq!(old.chat_width, 500.0);
+        let saved = toml::to_string_pretty(&old).unwrap();
+        assert!(
+            !saved.contains("chat_width"),
+            "the retired setting is still written: {saved}"
+        );
     }
 }

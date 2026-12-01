@@ -24,6 +24,14 @@ pub enum Side {
     Lab,
 }
 
+/// How a message is drawn: the Orchestrator's prose, a machine notice, or the user's own text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Variant {
+    Orchestrator,
+    System,
+    User,
+}
+
 /// One message with its parse cached.
 #[derive(Debug)]
 pub struct ChatMessage {
@@ -89,6 +97,17 @@ impl ChatMessage {
 
     pub fn is_folded(&self, fold_lines: usize) -> bool {
         !self.expanded && self.lines > fold_lines
+    }
+
+    /// `df_hub::mail::Kind` has no system variant (the Orchestrator writes Chat/Report/Summary
+    /// like prose), so the sender decides: the user, the Orchestrator, or a machine notice such
+    /// as `lab` or `watchdog`, drawn with its source.
+    pub fn variant(&self) -> Variant {
+        match (self.side, self.from.as_str()) {
+            (Side::User, _) => Variant::User,
+            (Side::Lab, "orchestrator") => Variant::Orchestrator,
+            (Side::Lab, _) => Variant::System,
+        }
     }
 
     /// The code of every fenced block, for the code-block Copy buttons.
@@ -173,26 +192,31 @@ impl Chat {
     }
 
     /// The rows to draw: date separators between days, one label per run of messages from the
-    /// same side.
+    /// same speaker (a system notice's source counts separately from the Orchestrator).
     pub fn rows(&self) -> Vec<Row> {
         let mut rows = Vec::new();
         let mut last_day = None;
-        let mut last_side = None;
+        let mut last_speaker: Option<String> = None;
         for (i, m) in self.messages.iter().enumerate().skip(self.first_shown()) {
             let day = m.ts.with_timezone(&Local).date_naive();
             if last_day != Some(day) {
                 rows.push(Row::DateSeparator(day.format("%A, %d %B %Y").to_string()));
                 last_day = Some(day);
-                last_side = None;
+                last_speaker = None;
             }
-            let label = (last_side != Some(m.side)).then(|| {
-                if m.side == Side::User {
-                    "You".to_string()
-                } else {
-                    pretty_name(&m.from)
-                }
-            });
-            last_side = Some(m.side);
+            let variant = m.variant();
+            let speaker = match variant {
+                Variant::User => "user".to_string(),
+                Variant::Orchestrator => "orchestrator".to_string(),
+                Variant::System => format!("system:{}", m.from),
+            };
+            let label =
+                (last_speaker.as_deref() != Some(speaker.as_str())).then(|| match variant {
+                    Variant::User => "You".to_string(),
+                    Variant::Orchestrator => pretty_name(&m.from),
+                    Variant::System => m.from.clone(),
+                });
+            last_speaker = Some(speaker);
             rows.push(Row::Message { index: i, label });
         }
         rows
