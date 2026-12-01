@@ -338,6 +338,7 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
         Cmd::Spec(SpecCmd::Lint { file }) if inside => {
             return spec_lint(&file, Some(df_core::paths::inside::SPEC_DRAFTS));
         }
+        Cmd::Usage { json } if inside => inner::usage(json)?,
         _ if inside => return Err("this command runs on the host, not inside the lab".into()),
         Cmd::Lab(c) => return host::lab_cmd(&state, &cli.lab, c),
         Cmd::Models { harness, refresh } => {
@@ -354,34 +355,7 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
             let settings = df_core::settings::LabSettings::load(&state.lab_toml())?;
             let r = df_hub::usage::UsageMeter::new(labp.usage())
                 .report(&settings.usage, chrono::Utc::now());
-            if json {
-                println!("{}", serde_json::to_string_pretty(&r).unwrap());
-            } else {
-                println!(
-                    "{:<32} {:>12} {:>8} {:>10}",
-                    "harness / group", "tokens", "turns", "time"
-                );
-                for (title, map) in [
-                    ("", &r.by_harness),
-                    ("role ", &r.by_harness_role),
-                    ("team ", &r.by_harness_team),
-                    ("project ", &r.by_harness_project),
-                    ("day ", &r.by_day_harness),
-                ] {
-                    for (k, t) in map {
-                        println!(
-                            "{:<32} {:>12} {:>8} {:>9}s",
-                            format!("{title}{k}"),
-                            t.tokens,
-                            t.turns,
-                            t.duration_ms / 1000
-                        );
-                    }
-                }
-                for (h, p) in &r.window_percent {
-                    println!("window {h}: {p}%");
-                }
-            }
+            print!("{}", inner::format_usage(&r, json));
         }
         Cmd::Watchdog(WatchdogCmd::Check) => {
             let a = host::watchdog::check(&state, &labp, false)?;

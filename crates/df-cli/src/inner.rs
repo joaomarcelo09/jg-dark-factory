@@ -119,6 +119,63 @@ pub fn team(cmd: crate::TeamCmd) -> Result<(), String> {
     Ok(())
 }
 
+/// `dark-factory usage` inside the lab: the hub's report, read-only.
+pub fn usage(json_out: bool) -> Result<(), String> {
+    let v = call(InitRequest::Usage)?;
+    let r: df_hub::usage::Report =
+        serde_json::from_value(v).map_err(|e| format!("bad usage report: {e}"))?;
+    print!("{}", format_usage(&r, json_out));
+    Ok(())
+}
+
+/// The usage report as text (or JSON), the same on the host and inside the lab.
+pub fn format_usage(r: &df_hub::usage::Report, json_out: bool) -> String {
+    if json_out {
+        return format!("{}\n", serde_json::to_string_pretty(r).unwrap_or_default());
+    }
+    let mut out = format!(
+        "{:<32} {:>12} {:>12} {:>12} {:>12} {:>12} {:>8} {:>10}\n",
+        "harness / group",
+        "counted",
+        "input",
+        "output",
+        "cache write",
+        "cache read",
+        "turns",
+        "time"
+    );
+    for (title, map) in [
+        ("", &r.by_harness),
+        ("role ", &r.by_harness_role),
+        ("team ", &r.by_harness_team),
+        ("project ", &r.by_harness_project),
+        ("day ", &r.by_day_harness),
+    ] {
+        for (k, t) in map {
+            out.push_str(&format!(
+                "{:<32} {:>12} {:>12} {:>12} {:>12} {:>12} {:>8} {:>9}s\n",
+                format!("{title}{k}"),
+                t.tokens,
+                t.input,
+                t.output,
+                t.cache_write,
+                t.cache_read,
+                t.turns,
+                t.duration_ms / 1000
+            ));
+        }
+    }
+    for (h, p) in &r.window_percent {
+        let how = r
+            .window
+            .get(h)
+            .map(|w| format!(" ({})", w.describe(h)))
+            .unwrap_or_default();
+        out.push_str(&format!("window {h}: {p}%{how}\n"));
+    }
+    out
+}
+
 pub fn project(cmd: crate::ProjectInnerCmd) -> Result<(), String> {
     use crate::ProjectInnerCmd::*;
     let v = match cmd {

@@ -1045,7 +1045,11 @@ impl Supervisor {
             agent: rec.name.clone(),
             team: rec.project.clone(),
             project: rec.project.clone(),
-            tokens: r.usage.total(),
+            tokens: r.usage.counted(),
+            input: r.usage.input,
+            output: r.usage.output,
+            cache_read: r.usage.cache_read,
+            cache_write: r.usage.cache_write,
             turns,
             duration_ms: r.duration_ms.unwrap_or(0),
         };

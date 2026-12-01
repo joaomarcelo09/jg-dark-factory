@@ -19,8 +19,17 @@ use df_hub::ci::{CiTracker, Verdict};
 use df_hub::control::{Control, PauseKind, SlotAnswer};
 use df_hub::mail::{Kind, Mail};
 use df_hub::proto::{HubReply, HubRequest};
-use df_hub::usage::{Throttle, UsageMeter, max_workers};
+use df_hub::usage::{Throttle, UsageMeter, WindowEstimate, max_workers};
 use serde_json::json;
+
+/// The refusal for a new worker on a harness whose window is above the stop threshold: it names
+/// the number it rests on, so the user can tell an estimate from a real limit.
+pub fn stop_reason(harness: &str, w: &WindowEstimate, stop_percent: u32) -> String {
+    format!(
+        "{}, at or above the {stop_percent}% stop threshold; no new {harness} worker until the window resets (another harness may still have room)",
+        w.describe(harness)
+    )
+}
 
 pub struct Hub {
     pub state: StatePaths,
@@ -157,9 +166,14 @@ impl Hub {
                 let answer = match control.slot(&harness, running, configured, now) {
                     SlotAnswer::Granted if worker && throttle == Throttle::Stopped => {
                         SlotAnswer::Refused {
-                            reason: format!(
-                                "{harness} usage is above {}% of the estimated window; no new {harness} worker until the reset (another harness may still have room)",
-                                settings.usage.stop_percent
+                            reason: stop_reason(
+                                &harness,
+                                &UsageMeter::new(self.lab.usage()).window_estimate(
+                                    h,
+                                    &settings.usage,
+                                    now,
+                                ),
+                                settings.usage.stop_percent,
                             ),
                         }
                     }
@@ -176,6 +190,11 @@ impl Hub {
             HubRequest::Usage { record } => {
                 let _ = UsageMeter::new(self.lab.usage()).record(&record);
                 HubReply::ok(json!(null))
+            }
+            HubRequest::UsageReport => {
+                let settings = self.settings();
+                let r = UsageMeter::new(self.lab.usage()).report(&settings.usage, now);
+                HubReply::ok(serde_json::to_value(&r).unwrap())
             }
             HubRequest::Rate { rate } => {
                 let _ = UsageMeter::new(self.lab.usage()).record_rate(rate);

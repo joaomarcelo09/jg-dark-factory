@@ -82,6 +82,8 @@ pub enum InitRequest {
     },
     /// The board (any agent).
     ProjectList,
+    /// The usage report, read-only (any agent).
+    Usage,
     /// Asks the host to add a spec version to a project from a file under `/lab/specs`
     /// (Orchestrator).
     SpecRequest {

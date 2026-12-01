@@ -147,6 +147,11 @@ impl TokenUsage {
     pub fn total(&self) -> u64 {
         self.input + self.output + self.cache_read + self.cache_write
     }
+
+    /// Tokens that count toward a plan window by default: cache reads are left out.
+    pub fn counted(&self) -> u64 {
+        self.input + self.output + self.cache_write
+    }
 }
 
 /// The outcome of one turn (live) or one job (one-shot).

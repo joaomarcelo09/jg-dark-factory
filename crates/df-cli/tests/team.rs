@@ -253,6 +253,10 @@ fn team_start_limits_are_held_by_the_host() {
             team: None,
             project: None,
             tokens: 10_000_000_000,
+            input: 0,
+            output: 0,
+            cache_read: 0,
+            cache_write: 0,
             turns: 1,
             duration_ms: 1,
         })
@@ -260,7 +264,7 @@ fn team_start_limits_are_held_by_the_host() {
     let o = lab.cmd(&["team", "start", "--role", "coder", "--brief", "x"]);
     let err = String::from_utf8_lossy(&o.stderr);
     assert!(
-        !o.status.success() && err.contains("claude-code usage is above") && !err.contains("of 0"),
+        !o.status.success() && err.contains("claude-code estimate") && !err.contains("of 0"),
         "{err}"
     );
 }

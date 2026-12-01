@@ -153,6 +153,9 @@ pub struct Usage {
     /// Estimated tokens per usage window, per harness id (the plans publish no exact number).
     pub window_tokens: std::collections::BTreeMap<String, u64>,
     pub window_hours: u64,
+    /// How much a cache-read token counts toward the window estimate, against 1.0 for input,
+    /// output and cache writes. Plans do not count cache reads, so the default is 0.
+    pub cache_read_weight: f64,
     pub throttle_percent: u32,
     pub stop_percent: u32,
     /// Seconds after a usage-limit reset before parked work resumes.
@@ -172,6 +175,7 @@ impl Default for Usage {
             .map(|(k, v)| (k.to_string(), v))
             .collect(),
             window_hours: 5,
+            cache_read_weight: 0.0,
             throttle_percent: 80,
             stop_percent: 95,
             resume_after_reset_secs: 120,

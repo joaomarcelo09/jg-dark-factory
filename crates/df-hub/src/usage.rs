@@ -24,9 +24,33 @@ pub struct UsageRecord {
     pub team: Option<String>,
     #[serde(default)]
     pub project: Option<String>,
+    /// Tokens that count toward the window at the default settings: input, output and cache
+    /// writes (cache reads are kept apart in `cache_read`). Old records hold everything here.
     pub tokens: u64,
+    /// The parts of the turn, kept separately so the window estimate can weigh cache reads.
+    /// Absent (zero) in old records, which then count by `tokens` alone.
+    #[serde(default)]
+    pub input: u64,
+    #[serde(default)]
+    pub output: u64,
+    #[serde(default)]
+    pub cache_read: u64,
+    #[serde(default)]
+    pub cache_write: u64,
     pub turns: u64,
     pub duration_ms: u64,
+}
+
+impl UsageRecord {
+    /// What this record adds to the window estimate: `input + output + cache_write +
+    /// cache_read * cache_read_weight`. An old record without the parts counts by `tokens`.
+    pub fn counted(&self, cache_read_weight: f64) -> f64 {
+        if self.input == 0 && self.output == 0 && self.cache_read == 0 && self.cache_write == 0 {
+            return self.tokens as f64;
+        }
+        (self.input + self.output + self.cache_write) as f64
+            + self.cache_read as f64 * cache_read_weight.max(0.0)
+    }
 }
 
 /// A utilization the harness itself reported (better than our estimate when recent).
@@ -55,6 +79,14 @@ pub struct UsageMeter {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Totals {
     pub tokens: u64,
+    #[serde(default)]
+    pub input: u64,
+    #[serde(default)]
+    pub output: u64,
+    #[serde(default)]
+    pub cache_read: u64,
+    #[serde(default)]
+    pub cache_write: u64,
     pub turns: u64,
     pub duration_ms: u64,
 }
@@ -62,6 +94,10 @@ pub struct Totals {
 impl Totals {
     fn add(&mut self, r: &UsageRecord) {
         self.tokens += r.tokens;
+        self.input += r.input;
+        self.output += r.output;
+        self.cache_read += r.cache_read;
+        self.cache_write += r.cache_write;
         self.turns += r.turns;
         self.duration_ms += r.duration_ms;
     }
@@ -76,6 +112,50 @@ pub struct Report {
     pub by_harness_project: BTreeMap<String, Totals>,
     pub by_day_harness: BTreeMap<String, Totals>,
     pub window_percent: BTreeMap<String, f64>,
+    /// What each window percentage rests on (estimate or harness-reported).
+    #[serde(default)]
+    pub window: BTreeMap<String, WindowEstimate>,
+}
+
+/// The window usage of one harness and where the number comes from.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WindowEstimate {
+    pub fraction: f64,
+    /// Estimated tokens counted in the window (0 when the harness reported a utilization).
+    pub used_tokens: u64,
+    pub cap_tokens: u64,
+    pub window_hours: u64,
+    /// True when `fraction` is a utilization the harness reported itself.
+    pub reported: bool,
+}
+
+impl WindowEstimate {
+    /// "opencode estimate 5.8M of 6.0M tokens in 5h", or the reported utilization.
+    pub fn describe(&self, harness: &str) -> String {
+        if self.reported {
+            format!(
+                "{harness} reported {:.0}% of its window in use",
+                self.fraction * 100.0
+            )
+        } else {
+            format!(
+                "{harness} estimate {} of {} tokens in {}h",
+                human_tokens(self.used_tokens),
+                human_tokens(self.cap_tokens),
+                self.window_hours
+            )
+        }
+    }
+}
+
+fn human_tokens(n: u64) -> String {
+    if n >= 1_000_000 {
+        format!("{:.1}M", n as f64 / 1e6)
+    } else if n >= 1_000 {
+        format!("{:.1}k", n as f64 / 1e3)
+    } else {
+        n.to_string()
+    }
 }
 
 impl UsageMeter {
@@ -123,14 +203,22 @@ impl UsageMeter {
             .collect()
     }
 
-    /// Fraction of the estimated window used by `harness`, at `now`. A utilization reported by the
-    /// harness in the last 10 minutes wins over the estimate.
-    pub fn window_fraction(
+    /// The window usage of `harness` at `now`. A utilization reported by the harness in the last
+    /// 10 minutes wins over the estimate. The estimate counts input, output and cache writes, and
+    /// cache reads at `settings.cache_read_weight` (0 by default: every step of a long session
+    /// re-reads its cached context, which the plans' limits do not count).
+    pub fn window_estimate(
         &self,
         harness: HarnessId,
         settings: &UsageSettings,
         now: DateTime<Utc>,
-    ) -> f64 {
+    ) -> WindowEstimate {
+        let cap = settings
+            .window_tokens
+            .get(harness.as_str())
+            .copied()
+            .unwrap_or(u64::MAX)
+            .max(1);
         let rates: BTreeMap<String, ReportedRate> = std::fs::read(self.rates_path())
             .ok()
             .and_then(|b| serde_json::from_slice(&b).ok())
@@ -138,23 +226,39 @@ impl UsageMeter {
         if let Some(r) = rates.get(harness.as_str()) {
             let still_valid = r.resets_at.is_none_or(|t| t > now.timestamp());
             if now - r.ts < Duration::minutes(10) && still_valid {
-                return r.utilization;
+                return WindowEstimate {
+                    fraction: r.utilization,
+                    used_tokens: 0,
+                    cap_tokens: cap,
+                    window_hours: settings.window_hours,
+                    reported: true,
+                };
             }
         }
         let window = Duration::hours(settings.window_hours as i64);
-        let used: u64 = self
+        let used: f64 = self
             .records()
             .iter()
             .filter(|r| r.harness == harness && now - r.ts < window)
-            .map(|r| r.tokens)
+            .map(|r| r.counted(settings.cache_read_weight))
             .sum();
-        let cap = settings
-            .window_tokens
-            .get(harness.as_str())
-            .copied()
-            .unwrap_or(u64::MAX)
-            .max(1);
-        used as f64 / cap as f64
+        WindowEstimate {
+            fraction: used / cap as f64,
+            used_tokens: used.round() as u64,
+            cap_tokens: cap,
+            window_hours: settings.window_hours,
+            reported: false,
+        }
+    }
+
+    /// Fraction of the window used by `harness`, at `now`.
+    pub fn window_fraction(
+        &self,
+        harness: HarnessId,
+        settings: &UsageSettings,
+        now: DateTime<Utc>,
+    ) -> f64 {
+        self.window_estimate(harness, settings, now).fraction
     }
 
     pub fn throttle(
@@ -196,10 +300,10 @@ impl UsageMeter {
                 .add(&r);
         }
         for h in HarnessId::ALL {
-            rep.window_percent.insert(
-                h.as_str().into(),
-                (self.window_fraction(h, settings, now) * 1000.0).round() / 10.0,
-            );
+            let w = self.window_estimate(h, settings, now);
+            rep.window_percent
+                .insert(h.as_str().into(), (w.fraction * 1000.0).round() / 10.0);
+            rep.window.insert(h.as_str().into(), w);
         }
         rep
     }

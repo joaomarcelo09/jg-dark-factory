@@ -24,6 +24,10 @@ fn rec(h: HarnessId, tokens: u64, ts: chrono::DateTime<Utc>) -> UsageRecord {
         team: Some("toy".into()),
         project: Some("toy".into()),
         tokens,
+        input: 0,
+        output: 0,
+        cache_read: 0,
+        cache_write: 0,
         turns: 1,
         duration_ms: 1500,
     }
@@ -582,4 +586,129 @@ fn ci_summary_reads_check_runs_and_statuses() {
         Some(("11".into(), None))
     );
     assert_eq!(run_and_job("https://dashboard.gitguardian.com"), None);
+}
+
+fn parts(
+    h: HarnessId,
+    input: u64,
+    output: u64,
+    cache_write: u64,
+    cache_read: u64,
+    ts: chrono::DateTime<Utc>,
+) -> UsageRecord {
+    UsageRecord {
+        input,
+        output,
+        cache_write,
+        cache_read,
+        tokens: input + output + cache_write,
+        ..rec(h, 0, ts)
+    }
+}
+
+#[test]
+fn usage_window_ignores_cache_reads() {
+    let dir = tempfile::tempdir().unwrap();
+    let meter = UsageMeter::new(dir.path().join("usage.jsonl"));
+    let mut s = UsageSettings::default();
+    s.window_tokens.insert("opencode".into(), 1000);
+    let now = Utc::now();
+    // 100 counted tokens, 5000 cache reads: far above the cap if cache reads counted.
+    meter
+        .record(&parts(HarnessId::OpenCode, 60, 30, 10, 5000, now))
+        .unwrap();
+    assert_eq!(s.cache_read_weight, 0.0);
+    let f = meter.window_fraction(HarnessId::OpenCode, &s, now);
+    assert!((f - 0.1).abs() < 1e-9, "{f}");
+    assert_eq!(
+        meter.throttle(HarnessId::OpenCode, &s, now),
+        Throttle::Normal
+    );
+    // With a weight, cache reads count at that weight.
+    s.cache_read_weight = 0.1;
+    let f = meter.window_fraction(HarnessId::OpenCode, &s, now);
+    assert!((f - 0.6).abs() < 1e-9, "{f}");
+    // The report keeps the parts apart and says what it rests on.
+    let r = meter.report(&s, now);
+    assert_eq!(r.by_harness["opencode"].cache_read, 5000);
+    assert_eq!(r.by_harness["opencode"].input, 60);
+    let w = &r.window["opencode"];
+    assert_eq!(
+        (w.used_tokens, w.cap_tokens, w.window_hours),
+        (600, 1000, 5)
+    );
+    assert_eq!(
+        w.describe("opencode"),
+        "opencode estimate 600 of 1.0k tokens in 5h"
+    );
+}
+
+#[test]
+fn usage_old_records_still_parse() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("usage.jsonl");
+    let now = Utc::now();
+    let old = format!(
+        r#"{{"ts":"{}","harness":"opencode","model":"m","role":"coder","agent":"coder-1","tokens":500,"turns":2,"duration_ms":10}}"#,
+        now.to_rfc3339()
+    );
+    std::fs::write(&path, format!("{old}\n")).unwrap();
+    let meter = UsageMeter::new(&path);
+    let recs = meter.records();
+    assert_eq!(recs.len(), 1);
+    assert_eq!((recs[0].input, recs[0].cache_read), (0, 0));
+    let mut s = UsageSettings::default();
+    s.window_tokens.insert("opencode".into(), 1000);
+    // It counts by its `tokens`, whatever the cache read weight.
+    for w in [0.0, 1.0] {
+        s.cache_read_weight = w;
+        let f = meter.window_fraction(HarnessId::OpenCode, &s, now);
+        assert!((f - 0.5).abs() < 1e-9, "{f}");
+    }
+    assert_eq!(meter.report(&s, now).by_harness["opencode"].tokens, 500);
+}
+
+#[test]
+fn usage_reported_limit_still_stops() {
+    let dir = tempfile::tempdir().unwrap();
+    let meter = UsageMeter::new(dir.path().join("usage.jsonl"));
+    let s = UsageSettings::default();
+    let now = Utc::now();
+    // Mostly cache reads: the estimate stays low, so only the reported limit can stop it.
+    meter
+        .record(&parts(HarnessId::OpenCode, 10, 10, 0, 50_000_000, now))
+        .unwrap();
+    assert_eq!(
+        meter.throttle(HarnessId::OpenCode, &s, now),
+        Throttle::Normal
+    );
+    let mut c = Control::default();
+    assert_eq!(c.slot("opencode", 0, 4, now), SlotAnswer::Granted);
+    let reset = now + Duration::hours(2);
+    let until = c.pause_for_limit("opencode", Some(reset), "usage limit reached", 120, now);
+    match c.slot("opencode", 0, 4, now) {
+        SlotAnswer::Refused { reason } => assert!(reason.contains("paused until"), "{reason}"),
+        a => panic!("{a:?}"),
+    }
+    // Other harnesses are unaffected; after the reset the harness is open again.
+    assert_eq!(c.slot("claude-code", 0, 4, now), SlotAnswer::Granted);
+    let mut c2 = c.clone();
+    c2.expire(until + Duration::seconds(1));
+    assert_eq!(
+        c2.slot("opencode", 0, 4, until + Duration::seconds(1)),
+        SlotAnswer::Granted
+    );
+    // A utilization the harness reports itself also stops it, whatever the estimate says.
+    meter
+        .record_rate(ReportedRate {
+            harness: HarnessId::OpenCode,
+            utilization: 0.99,
+            resets_at: Some(reset.timestamp()),
+            ts: now,
+        })
+        .unwrap();
+    assert_eq!(
+        meter.throttle(HarnessId::OpenCode, &s, now),
+        Throttle::Stopped
+    );
 }

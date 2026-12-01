@@ -21,6 +21,8 @@ pub enum HubRequest {
     Usage {
         record: UsageRecord,
     },
+    /// The usage report (read-only), as `dark-factory usage` prints it.
+    UsageReport,
     Rate {
         rate: ReportedRate,
     },

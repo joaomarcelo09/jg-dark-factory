@@ -144,6 +144,10 @@ fn daily_summary_is_posted_with_usage_per_harness() {
                 team: None,
                 project: None,
                 tokens: t,
+                input: 0,
+                output: 0,
+                cache_read: 0,
+                cache_write: 0,
                 turns: 2,
                 duration_ms: 120_000,
             })

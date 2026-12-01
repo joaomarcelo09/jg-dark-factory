@@ -309,6 +309,13 @@ pub fn handle(sup: &Arc<Supervisor>, caller: &str, req: InitRequest) -> InitRepl
             }
             Ok(r.data)
         }
+        InitRequest::Usage => {
+            let r = hub_call(sup, HubRequest::UsageReport);
+            if !r.ok {
+                return Err(r.error.unwrap_or_default());
+            }
+            Ok(r.data)
+        }
         InitRequest::ProjectRequest { link, name, spec } => {
             let allowed = caller == "host"
                 || sup
