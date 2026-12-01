@@ -298,6 +298,36 @@ impl Harness for Codex {
         }
         r
     }
+    fn oneshot_steps(&self, line: &str) -> Vec<String> {
+        let Ok(v) = serde_json::from_str::<Value>(line.trim()) else {
+            return Vec::new();
+        };
+        let item = &v["item"];
+        let kind = item.get("type").and_then(Value::as_str).unwrap_or("");
+        // Commands and tool calls are logged when they start; file edits only exist once done.
+        match (v.get("type").and_then(Value::as_str), kind) {
+            (Some("item.started"), "command_execution") => {
+                vec![crate::step_line("shell", &item["command"])]
+            }
+            (Some("item.started"), "mcp_tool_call") => vec![crate::step_line(
+                item.get("tool").and_then(Value::as_str).unwrap_or("tool"),
+                &item["arguments"],
+            )],
+            (Some("item.started"), "web_search") => {
+                vec![crate::step_line("web_search", &item["query"])]
+            }
+            (Some("item.completed"), "file_change") => {
+                let paths: Vec<&str> = item["changes"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|c| c.get("path").and_then(Value::as_str))
+                    .collect();
+                vec![crate::step_line("edit", &Value::String(paths.join(", ")))]
+            }
+            _ => Vec::new(),
+        }
+    }
     fn detect_usage_limit(&self, text: &str) -> Option<UsageLimit> {
         limits::detect(text, chrono::Utc::now())
     }

@@ -25,6 +25,9 @@ turn; their results arrive as messages. Start the first coder as soon as the fir
    `--harness` or `--model` that differs from the setting is reported to the user.
 4. **Direct** them with `dark-factory team send <agent> <message>`; read results with
    `dark-factory team logs <agent>`; stop them with `dark-factory team stop <agent>`.
+   The log shows each step a worker takes as a `step:` line, written by the lab as it happens.
+   A worker whose last step is recent is working, however quiet: let it finish. Do not judge it
+   by the harness's own files, and do not stop it for a startup warning in them.
 5. **Ship**: tests by a tester, review by a reviewer, then `dark-factory broker push`,
    `dark-factory broker pr-create`, `dark-factory broker ci-status`, `dark-factory broker merge`
    (into `develop` only). `ci-status` starts with `ci: pass|pending|fail|none`; while it is

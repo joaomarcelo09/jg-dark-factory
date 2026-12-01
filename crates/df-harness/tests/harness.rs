@@ -153,6 +153,84 @@ fn conformance_live_mode_resumes_the_same_session() {
 }
 
 #[test]
+fn one_shot_steps_name_each_tool_call_and_the_result_still_parses() {
+    let a = "/lab/projects/toy/worktrees/main/a.txt";
+    let cases = [
+        (
+            HarnessId::ClaudeCode,
+            vec!["Bash: ls".to_string(), format!("Read: {a}")],
+        ),
+        (
+            HarnessId::OpenCode,
+            vec![
+                "shell: ls".to_string(),
+                format!("read: {a}"),
+                "shell: cargo test -p df-core (failed)".to_string(),
+            ],
+        ),
+        (
+            HarnessId::Agy,
+            vec!["run_command: ls".to_string(), format!("read_file: {a}")],
+        ),
+        (
+            HarnessId::Codex,
+            vec!["shell: bash -lc ls".to_string(), format!("edit: {a}")],
+        ),
+    ];
+    for (id, want) in cases {
+        let h = adapter(id);
+        let out = fixture(id, "steps.jsonl");
+        let steps: Vec<String> = out.lines().flat_map(|l| h.oneshot_steps(l)).collect();
+        assert_eq!(steps, want, "{id}");
+        // The streamed output still yields the run's result.
+        let r = h.parse_oneshot(&out, "", Some(0));
+        assert!(r.ok, "{id}: {r:?}");
+        assert_eq!(r.text.trim(), "done", "{id}");
+    }
+}
+
+#[test]
+fn one_shot_runs_stream_their_events() {
+    let profile = LabProfile::builtin();
+    for h in all_adapters() {
+        let l = launch(Role::Coder, h.id(), "m");
+        let args = h.oneshot_command(&profile, &l, "x").args;
+        let streams = match h.id() {
+            HarnessId::ClaudeCode => {
+                args.windows(2)
+                    .any(|w| w == ["--output-format", "stream-json"])
+                    && args.iter().any(|a| a == "--verbose")
+            }
+            HarnessId::Agy => args
+                .windows(2)
+                .any(|w| w == ["--output-format", "stream-json"]),
+            HarnessId::OpenCode => args.windows(2).any(|w| w == ["--format", "json"]),
+            HarnessId::Codex => args.iter().any(|a| a == "--json"),
+        };
+        assert!(streams, "{}: {args:?}", h.id());
+    }
+}
+
+#[test]
+fn a_step_line_is_one_short_redacted_line() {
+    let long = "x".repeat(500);
+    let s = df_harness::step_line("shell", &serde_json::json!({"command": long}));
+    assert!(s.chars().count() <= 201 && s.ends_with('…'), "{s}");
+    let s = df_harness::step_line("shell", &serde_json::json!({"command": "a\n  b"}));
+    assert_eq!(s, "shell: a b");
+    let s = df_harness::step_line("todo", &serde_json::json!({"items": [1]}));
+    assert_eq!(s, r#"todo: {"items":[1]}"#);
+    let s = df_harness::step_line("list", &serde_json::Value::Null);
+    assert_eq!(s, "list");
+    let token = format!("ghp_{}", "A".repeat(30));
+    let s = df_harness::step_line(
+        "shell",
+        &serde_json::json!({"command": format!("echo {token}")}),
+    );
+    assert!(!s.contains(&token), "{s}");
+}
+
+#[test]
 fn conformance_one_shot_parses_recorded_results() {
     let cases = [
         (HarnessId::ClaudeCode, "oneshot.json"),

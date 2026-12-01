@@ -78,6 +78,8 @@ fn team_commands_run_inside_the_container() {
     });
     let (out, _, _) = lab.inside(c, "dark-factory team logs coder-1");
     assert!(out.contains("result"), "{out}");
+    // Each tool call the worker made is in its log, written by the lab as it happened.
+    assert!(out.contains("step: Bash: ls"), "{out}");
     // Stop: a new long job, then stopped.
     lab.inside(
         c,

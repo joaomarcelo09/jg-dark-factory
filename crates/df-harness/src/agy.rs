@@ -214,7 +214,8 @@ impl Harness for Agy {
     }
     fn oneshot_command(&self, _profile: &LabProfile, launch: &Launch, prompt: &str) -> CommandSpec {
         let mut a = args(launch);
-        a.extend(["--output-format".into(), "json".into()]);
+        // Streamed, so each tool call can be logged as it happens; the last line is the result.
+        a.extend(["--output-format".into(), "stream-json".into()]);
         a.push(format!(
             "--print={}",
             with_instructions(&launch.system_prompt, prompt)
@@ -249,6 +250,21 @@ impl Harness for Agy {
                 ..Default::default()
             },
         }
+    }
+    fn oneshot_steps(&self, line: &str) -> Vec<String> {
+        let Ok(v) = serde_json::from_str::<Value>(line.trim()) else {
+            return Vec::new();
+        };
+        let s = &v["step_update"];
+        // A tool step is reported when it starts (ACTIVE) and again when it is DONE.
+        if v.get("event").and_then(Value::as_str) != Some("step_update")
+            || s.get("step_type").and_then(Value::as_str) != Some("tool")
+            || s.get("state").and_then(Value::as_str) != Some("ACTIVE")
+        {
+            return Vec::new();
+        }
+        let tool = s.get("tool_name").and_then(Value::as_str).unwrap_or("tool");
+        vec![crate::step_line(tool, &s["tool_info"]["parameters"])]
     }
     fn detect_usage_limit(&self, text: &str) -> Option<UsageLimit> {
         limits::detect(text, chrono::Utc::now())

@@ -288,9 +288,11 @@ impl Harness for ClaudeCode {
     }
     fn oneshot_command(&self, _profile: &LabProfile, launch: &Launch, prompt: &str) -> CommandSpec {
         let mut args = common_args(launch);
+        // Streamed, so each tool call can be logged as it happens; the last line is the result.
         args.extend([
             "--output-format".into(),
-            "json".into(),
+            "stream-json".into(),
+            "--verbose".into(),
             "--no-session-persistence".into(),
         ]);
         if let Some(n) = launch.max_turns {
@@ -338,6 +340,26 @@ impl Harness for ClaudeCode {
                 }
             }
         }
+    }
+    fn oneshot_steps(&self, line: &str) -> Vec<String> {
+        let Ok(v) = serde_json::from_str::<Value>(line.trim()) else {
+            return Vec::new();
+        };
+        if v.get("type").and_then(Value::as_str) != Some("assistant") {
+            return Vec::new();
+        }
+        v.pointer("/message/content")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter(|b| b.get("type").and_then(Value::as_str) == Some("tool_use"))
+            .map(|b| {
+                crate::step_line(
+                    b.get("name").and_then(Value::as_str).unwrap_or("tool"),
+                    &b["input"],
+                )
+            })
+            .collect()
     }
     fn detect_usage_limit(&self, text: &str) -> Option<UsageLimit> {
         limits::detect(text, chrono::Utc::now())

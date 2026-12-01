@@ -780,13 +780,23 @@ impl Supervisor {
             let _ = err.read_to_string(&mut s);
             s
         });
+        let h = adapter(rec.harness);
+        // Read as it comes: each step the harness reports goes to the transcript right away.
         let mut stdout = String::new();
-        let _ = out.read_to_string(&mut stdout);
+        let mut reader = BufReader::new(&mut out);
+        let mut buf = Vec::new();
+        while matches!(reader.read_until(b'\n', &mut buf), Ok(n) if n > 0) {
+            let line = String::from_utf8_lossy(&buf);
+            for step in h.oneshot_steps(&line) {
+                self.transcript(name, &format!("step: {step}"));
+            }
+            stdout.push_str(&line);
+            buf.clear();
+        }
         let status = child.wait();
         df_sandbox::exec::untrack(child.id() as i32);
         let stderr = eh.join().unwrap_or_default();
         let code = status.as_ref().ok().and_then(|s| s.code());
-        let h = adapter(rec.harness);
         let result = h.parse_oneshot(&stdout, &stderr, code);
         let _ = OwnerLog::new(self.paths.agent_dir(name).join("stderr.log")).append(&stderr);
         self.record_usage(&rec, &result, 1);
