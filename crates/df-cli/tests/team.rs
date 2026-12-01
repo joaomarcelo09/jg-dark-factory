@@ -210,21 +210,14 @@ fn team_start_limits_are_held_by_the_host() {
     assert_ne!(code, Some(0));
     assert!(err.contains("slot limit reached (2 of 2 running)"), "{err}");
     lab.ok(&["team", "stop", "coordinator-toy"]);
-    // Paused for a usage limit.
+    // Paused by the user.
     let mut c = df_hub::control::Control::load(&lab.paths.dir);
-    let now = chrono::Utc::now();
-    c.pause_for_limit(
-        "claude-code",
-        Some(now + chrono::Duration::hours(1)),
-        "limit reached",
-        120,
-        now,
-    );
+    c.set_pause(df_hub::control::PauseKind::User, "paused by the user", None);
     c.save(&lab.paths.dir).unwrap();
     let o = lab.cmd(&["team", "start", "--role", "coder", "--brief", "x"]);
     let err = String::from_utf8_lossy(&o.stderr);
     assert!(
-        !o.status.success() && err.contains("paused until") && err.contains("usage limit"),
+        !o.status.success() && err.contains("paused until") && err.contains("paused by the user"),
         "{err}"
     );
     // Kill switch.
@@ -239,7 +232,7 @@ fn team_start_limits_are_held_by_the_host() {
         "{}",
         String::from_utf8_lossy(&o.stderr)
     );
-    // Usage past the stop threshold: the refusal names the usage, not "slot limit (n of 0)".
+    // Heavy usage on the meter never refuses work: the lab does not limit by its estimate.
     df_hub::control::Control::default()
         .save(&lab.paths.dir)
         .unwrap();
@@ -259,10 +252,7 @@ fn team_start_limits_are_held_by_the_host() {
         .unwrap();
     let o = lab.cmd(&["team", "start", "--role", "coder", "--brief", "x"]);
     let err = String::from_utf8_lossy(&o.stderr);
-    assert!(
-        !o.status.success() && err.contains("claude-code usage is above") && !err.contains("of 0"),
-        "{err}"
-    );
+    assert!(!err.contains("usage") && !err.contains("paused"), "{err}");
 }
 
 #[test]

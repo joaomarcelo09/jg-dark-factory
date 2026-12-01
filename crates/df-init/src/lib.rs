@@ -82,7 +82,6 @@ pub fn main() -> ! {
         sup.tick();
         if n.is_multiple_of(40) {
             sup.heartbeat();
-            sup.resume_parked();
         }
         n += 1;
         std::thread::sleep(Duration::from_millis(250));

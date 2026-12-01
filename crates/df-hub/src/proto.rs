@@ -24,14 +24,6 @@ pub enum HubRequest {
     Rate {
         rate: ReportedRate,
     },
-    /// A result carried a plan usage-limit error.
-    UsageLimit {
-        harness: String,
-        agent: String,
-        resets_at: Option<i64>,
-        message: String,
-        parked_message: Option<String>,
-    },
     Heartbeat,
     /// `df-init` publishes its agent table.
     Agents {
@@ -110,8 +102,6 @@ pub enum HubRequest {
     Roles,
     Settings,
     Status,
-    /// Parked work whose pause ended.
-    TakeParked,
     Stop,
     KillSwitch {
         on: bool,

@@ -1,4 +1,4 @@
-//! Autonomy parts that run in the product: watchdog, usage-limit pause, daily summary,
+//! Autonomy parts that run in the product: watchdog, usage limits (reported, never paused for),
 //! disk guard and worktree cleanup.
 
 mod common;
@@ -35,69 +35,34 @@ fn watchdog_recovers_a_down_orchestrator() {
 }
 
 #[test]
-fn usage_limit_pause_parks_work_and_resumes_after_the_reset() {
-    let lab = Lab::with("usage_limit", |s| {
-        let t = std::fs::read_to_string(s.lab_toml()).unwrap();
-        std::fs::write(
-            s.lab_toml(),
-            format!("{t}[usage]\nresume_after_reset_secs = 1\n"),
-        )
-        .unwrap();
-    });
+fn a_usage_limit_fails_the_turn_without_pausing_the_lab() {
+    let lab = Lab::new("usage_limit");
     lab.start();
     let mail = df_hub::mail::Mail::new(&lab.paths.dir);
     mail.send(
         "user",
         "orchestrator",
-        "FAKE:limit 4 please do the work",
+        "FAKE:limit 3600 please do the work",
         df_hub::mail::Kind::Chat,
         None,
     )
     .unwrap();
-    lab.wait_for("paused_until", 15, || {
-        lab.status().state == LabState::PausedUntil
+    // The turn fails with the limit named, and the lab keeps running.
+    lab.wait_for("the failed turn", 30, || {
+        mail.read("user")
+            .iter()
+            .any(|m| m.body.contains("The turn failed") && m.body.contains("usage limit"))
     });
     let st = lab.status();
-    assert!(
-        st.paused_until.is_some()
-            && st
-                .pause_reason
-                .as_deref()
-                .unwrap_or("")
-                .contains("usage limit"),
-        "{st:#?}"
-    );
-    // No new work while paused, with the reason.
+    assert_eq!(st.state, LabState::Running, "{st:#?}");
+    assert!(st.paused_until.is_none(), "{st:#?}");
+    // New work is not refused for it.
     let o = lab.cmd(&["team", "start", "--role", "coder", "--brief", "x"]);
-    assert!(String::from_utf8_lossy(&o.stderr).contains("paused until"));
-    // No retry before the reset: the session saw the message once.
-    let sessions = || -> String {
-        let dir = lab.paths.home("orchestrator").join(".claude/projects");
-        std::fs::read_dir(dir)
-            .unwrap()
-            .flatten()
-            .map(|e| std::fs::read_to_string(e.path()).unwrap())
-            .collect()
-    };
-    std::thread::sleep(std::time::Duration::from_secs(2));
-    assert_eq!(
-        sessions().matches("please do the work").count(),
-        1,
-        "retried during the pause"
-    );
     assert!(
-        mail.read("user")
-            .iter()
-            .all(|m| !m.body.contains("please do the work"))
+        !String::from_utf8_lossy(&o.stderr).contains("paused until"),
+        "{}",
+        String::from_utf8_lossy(&o.stderr)
     );
-    // After the reset (+ resume delay) the parked message is handled.
-    lab.wait_for("the parked work resumed", 30, || {
-        mail.read("user")
-            .iter()
-            .any(|m| m.body.contains("please do the work"))
-    });
-    assert_eq!(lab.status().state, LabState::Running);
-    assert!(lab.supervisor_log().contains("usage limit reached"));
 }
 
 #[test]

@@ -295,7 +295,11 @@ pub fn run(state_dir: Option<PathBuf>, dry_run: bool, chaos: bool) -> Result<Pat
         )?;
         if chaos {
             let t = std::fs::read_to_string(state.lab_toml()).unwrap_or_default();
-            std::fs::write(state.lab_toml(), format!("{t}\n[usage]\nresume_after_reset_secs = 1\n[sessions]\nbackoff_initial_secs = 1\n")).map_err(|e| e.to_string())?;
+            std::fs::write(
+                state.lab_toml(),
+                format!("{t}\n[sessions]\nbackoff_initial_secs = 1\n"),
+            )
+            .map_err(|e| e.to_string())?;
         }
         crate::host::lab::start(&state, "main", Duration::from_secs(60))?;
         if chaos {
@@ -447,28 +451,11 @@ fn kill_agent(lab: &df_core::paths::LabPaths, name: &str) -> Result<(), String> 
     Err(format!("host pid of {name} not found"))
 }
 
-/// The unattended-day events before the team forms: a plan usage limit, the Orchestrator killed
-/// mid-turn, and a full service restart.
+/// The unattended-day events before the team forms: the Orchestrator killed mid-turn, and a
+/// full service restart.
 fn chaos_before_team(state: &StatePaths, lab: &df_core::paths::LabPaths) -> Result<(), String> {
     let mail = df_hub::mail::Mail::new(&lab.dir);
     let replied = |marker: &str| mail.read("user").iter().any(|m| m.body.contains(marker));
-    mail.send(
-        "user",
-        "orchestrator",
-        "FAKE:limit 3 chaos-limit",
-        df_hub::mail::Kind::Chat,
-        None,
-    )
-    .map_err(|e| e.to_string())?;
-    wait("the usage-limit pause", 30, || {
-        df_core::status::LabStatus::load(&lab.status())
-            .ok()
-            .flatten()
-            .is_some_and(|s| s.state == df_core::status::LabState::PausedUntil)
-    })?;
-    wait("the parked message after the reset", 60, || {
-        replied("chaos-limit")
-    })?;
     mail.send(
         "user",
         "orchestrator",
